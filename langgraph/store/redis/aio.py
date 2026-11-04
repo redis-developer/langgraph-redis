@@ -53,6 +53,15 @@ _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 
 
+async def _asearch_cleanup_candidates(index: AsyncSearchIndex, query_text: str) -> Any:
+    """Return every cleanup candidate instead of Redis's default first 10."""
+    query = Query(query_text).return_field("prefix")
+    results = await index.search(query)
+    if results.total > len(results.docs):
+        results = await index.search(query.paging(0, results.total))
+    return results
+
+
 class AsyncRedisStore(
     BaseRedisStore[AsyncRedis, AsyncSearchIndex], AsyncBatchedBaseStore
 ):
@@ -500,10 +509,8 @@ class AsyncRedisStore(
             # Delete matching documents
             for op in deletes:
                 prefix = _namespace_to_text(op.namespace)
-                query = Query(
-                    f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
-                ).return_field("prefix")
-                results = await self.store_index.search(query)
+                query = f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
+                results = await _asearch_cleanup_candidates(self.store_index, query)
                 for doc in _matching_prefix_docs(results.docs, prefix):
                     await self._redis.delete(doc.id)
 
@@ -563,16 +570,16 @@ class AsyncRedisStore(
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
-            query = Query(
-                f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
-            ).return_field("prefix")
-            results = await self.store_index.search(query)
+            query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
+            results = await _asearch_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:
                 for doc in _matching_prefix_docs(results.docs, namespace):
                     await self._redis.delete(doc.id)
                 if self.index_config:
-                    vector_results = await self.vector_index.search(query)
+                    vector_results = await _asearch_cleanup_candidates(
+                        self.vector_index, query
+                    )
                     for doc_vec in _matching_prefix_docs(
                         vector_results.docs, namespace
                     ):
@@ -583,7 +590,9 @@ class AsyncRedisStore(
                     pipeline.delete(doc.id)
 
                 if self.index_config:
-                    vector_results = await self.vector_index.search(query)
+                    vector_results = await _asearch_cleanup_candidates(
+                        self.vector_index, query
+                    )
                     for doc_vec in _matching_prefix_docs(
                         vector_results.docs, namespace
                     ):

@@ -2,6 +2,7 @@
 
 import copy
 from typing import Any, AsyncIterator, Iterator
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,8 @@ from langgraph.store.base import Item
 from redisvl.index import AsyncSearchIndex, SearchIndex
 
 from langgraph.store.redis import AsyncRedisStore, RedisStore
+from langgraph.store.redis.aio import _asearch_cleanup_candidates
+from langgraph.store.redis.base import _search_cleanup_candidates
 from tests.embed_test_utils import CharacterEmbeddings
 
 WRITE_CASES = [
@@ -209,3 +212,23 @@ async def test_async_legacy_index_write_preserves_other_namespace(
         assert [i.value for i in await store.asearch(("users",), query="control")] == [
             control
         ]
+
+
+def test_sync_cleanup_search_reads_all_matches() -> None:
+    first_page = MagicMock(total=31, docs=[MagicMock()] * 10)
+    complete_page = MagicMock(total=31, docs=[MagicMock()] * 31)
+    index = MagicMock()
+    index.search.side_effect = [first_page, complete_page]
+
+    assert _search_cleanup_candidates(index, "*") is complete_page
+    assert index.search.call_count == 2
+
+
+async def test_async_cleanup_search_reads_all_matches() -> None:
+    first_page = MagicMock(total=31, docs=[MagicMock()] * 10)
+    complete_page = MagicMock(total=31, docs=[MagicMock()] * 31)
+    index = MagicMock()
+    index.search = AsyncMock(side_effect=[first_page, complete_page])
+
+    assert await _asearch_cleanup_candidates(index, "*") is complete_page
+    assert index.search.await_count == 2

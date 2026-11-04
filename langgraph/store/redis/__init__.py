@@ -44,6 +44,7 @@ from langgraph.store.redis.base import (
     _namespace_to_text,
     _row_to_item,
     _row_to_search_item,
+    _search_cleanup_candidates,
 )
 
 from .token_unescaper import TokenUnescaper
@@ -325,16 +326,16 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
-            query = Query(
-                f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
-            ).return_field("prefix")
-            results = self.store_index.search(query)
+            query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
+            results = _search_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:
                 for doc in _matching_prefix_docs(results.docs, namespace):
                     self._redis.delete(doc.id)
                 if self.index_config:
-                    vector_results = self.vector_index.search(query)
+                    vector_results = _search_cleanup_candidates(
+                        self.vector_index, query
+                    )
                     for doc_vec in _matching_prefix_docs(
                         vector_results.docs, namespace
                     ):
@@ -345,7 +346,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                     pipeline.delete(doc.id)
 
                 if self.index_config:
-                    vector_results = self.vector_index.search(query)
+                    vector_results = _search_cleanup_candidates(
+                        self.vector_index, query
+                    )
                     for doc_vec in _matching_prefix_docs(
                         vector_results.docs, namespace
                     ):

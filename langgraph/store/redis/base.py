@@ -537,10 +537,8 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
             # Delete matching documents
             for op in deletes:
                 prefix = _namespace_to_text(op.namespace)
-                query = Query(
-                    f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
-                ).return_field("prefix")
-                results = self.store_index.search(query)
+                query = f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
+                results = _search_cleanup_candidates(self.store_index, query)
                 for doc in _matching_prefix_docs(results.docs, prefix):
                     self._redis.delete(doc.id)
 
@@ -698,6 +696,15 @@ def _namespace_to_text(
 def _matching_prefix_docs(docs: Iterable[Any], prefix: str) -> Iterable[Any]:
     """Keep deletion candidates that belong to the exact namespace prefix."""
     return (doc for doc in docs if getattr(doc, "prefix", None) == prefix)
+
+
+def _search_cleanup_candidates(index: SearchIndex, query_text: str) -> Any:
+    """Return every cleanup candidate instead of Redis's default first 10."""
+    query = Query(query_text).return_field("prefix")
+    results = index.search(query)
+    if results.total > len(results.docs):
+        results = index.search(query.paging(0, results.total))
+    return results
 
 
 def _decode_ns(ns: str) -> tuple[str, ...]:

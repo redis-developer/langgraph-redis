@@ -136,11 +136,12 @@ def store(request):
     # Mock the search indices
     store.store_index = MagicMock()
     store.store_index.create = MagicMock()
-    store.store_index.search = MagicMock(return_value=MagicMock(docs=[]))
+    store.store_index.search = MagicMock(return_value=MagicMock(docs=[], total=0))
     store.store_index.load = MagicMock()
 
     store.vector_index = MagicMock()
     store.vector_index.create = MagicMock()
+    store.vector_index.search = MagicMock(return_value=MagicMock(docs=[], total=0))
     store.vector_index.query = MagicMock(return_value=[])
     store.vector_index.load = MagicMock()
 
@@ -248,16 +249,18 @@ def test_batch_put_ops_pre_delete_behavior(store):
 
     # Mock store_index.search to return a document that needs to be deleted
     mock_store_doc = MagicMock(id=doc_id_to_delete, prefix="test_ns")
-    store.store_index.search = MagicMock(return_value=MagicMock(docs=[mock_store_doc]))
+    store.store_index.search = MagicMock(
+        return_value=MagicMock(docs=[mock_store_doc], total=1)
+    )
 
     # Mock vector_index.search if index_config is present
     if store.index_config:
         mock_vector_doc = MagicMock(id=vector_doc_id_to_delete, prefix="test_ns")
         store.vector_index.search = MagicMock(
-            return_value=MagicMock(docs=[mock_vector_doc])
+            return_value=MagicMock(docs=[mock_vector_doc], total=1)
         )
     else:
-        store.vector_index.search = MagicMock(return_value=MagicMock(docs=[]))
+        store.vector_index.search = MagicMock(return_value=MagicMock(docs=[], total=0))
 
     put_ops = [
         (0, PutOp(namespace=("test_ns",), key="test_key", value={"data": "new_val"}))
