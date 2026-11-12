@@ -50,6 +50,9 @@ from .token_unescaper import TokenUnescaper
 _token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 
+# Initial FT.SEARCH page size when listing namespaces; see ``_search_all``.
+_LIST_NAMESPACES_PAGE_SIZE = 1000
+
 logger = logging.getLogger(__name__)
 
 
@@ -220,7 +223,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
             # Execute search with return_fields=["prefix"] to get just namespaces
             query = FilterQuery(filter_expression=base_query, return_fields=["prefix"])
-            res = self.store_index.search(query)
+            res = self._search_all(query, _LIST_NAMESPACES_PAGE_SIZE)
 
             # Extract unique namespaces
             namespaces = set()
@@ -241,6 +244,19 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
             results[idx] = sorted_namespaces
 
+    def _search_all(self, query: Query, page_size: int) -> Any:
+        """Run ``query`` against the store index and return every match.
+
+        FT.SEARCH returns only the first 10 documents unless the query sets a
+        limit, which silently truncates reads that need every match. Ask for
+        ``page_size`` documents first and, if the server reports more matches
+        than that, repeat the search with a limit covering all of them.
+        """
+        res = self.store_index.search(query.paging(0, max(page_size, 1)))
+        if res.total > len(res.docs):
+            res = self.store_index.search(query.paging(0, res.total))
+        return res
+
     def _batch_get_ops(
         self,
         get_ops: list[tuple[int, GetOp]],
@@ -252,7 +268,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         )  # Track keys that need TTL refreshed by op index
 
         for query, _, namespace, items in self._get_batch_GET_ops_queries(get_ops):
-            res = self.store_index.search(Query(query))
+            res = self._search_all(Query(query), len(items))
             # Parse JSON from each document
             key_to_row = {
                 json.loads(doc.json)["key"]: (json.loads(doc.json), doc.id)

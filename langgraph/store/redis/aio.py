@@ -51,6 +51,9 @@ _token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 
+# Initial FT.SEARCH page size when listing namespaces; see ``_search_all``.
+_LIST_NAMESPACES_PAGE_SIZE = 1000
+
 
 class AsyncRedisStore(
     BaseRedisStore[AsyncRedis, AsyncSearchIndex], AsyncBatchedBaseStore
@@ -394,6 +397,19 @@ class AsyncRedisStore(
             self.abatch(ops), asyncio.get_event_loop()
         ).result()
 
+    async def _search_all(self, query: Query, page_size: int) -> Any:
+        """Run ``query`` against the store index and return every match.
+
+        FT.SEARCH returns only the first 10 documents unless the query sets a
+        limit, which silently truncates reads that need every match. Ask for
+        ``page_size`` documents first and, if the server reports more matches
+        than that, repeat the search with a limit covering all of them.
+        """
+        res = await self.store_index.search(query.paging(0, max(page_size, 1)))
+        if res.total > len(res.docs):
+            res = await self.store_index.search(query.paging(0, res.total))
+        return res
+
     async def _batch_get_ops(
         self,
         get_ops: Sequence[tuple[int, GetOp]],
@@ -405,7 +421,7 @@ class AsyncRedisStore(
         )  # Track keys that need TTL refreshed by op index
 
         for query, _, namespace, items in self._get_batch_GET_ops_queries(get_ops):
-            res = await self.store_index.search(Query(query))
+            res = await self._search_all(Query(query), len(items))
             # Parse JSON from each document
             key_to_row = {
                 json.loads(doc.json)["key"]: (json.loads(doc.json), doc.id)
@@ -946,7 +962,7 @@ class AsyncRedisStore(
 
             # Execute search with return_fields=["prefix"] to get just namespaces
             query = FilterQuery(filter_expression=base_query, return_fields=["prefix"])
-            res = await self.store_index.search(query)
+            res = await self._search_all(query, _LIST_NAMESPACES_PAGE_SIZE)
 
             # Extract unique namespaces
             namespaces = set()
