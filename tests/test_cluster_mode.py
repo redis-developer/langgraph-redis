@@ -343,15 +343,15 @@ def test_batch_search_ops_vector_fetch_behavior(store):
 
 def test_batch_list_namespaces_ops_behavior(store):
     """Test listing namespaces in _batch_list_namespaces_ops."""
-    mock_doc1 = MagicMock(prefix="test.documents.public")
-    mock_doc2 = MagicMock(prefix="test.documents.private")
-    mock_doc3 = MagicMock(prefix="test.images.public")
-    mock_doc4 = MagicMock(prefix="prod.documents.public")
-
-    mock_search_result = MagicMock(
-        docs=[mock_doc1, mock_doc2, mock_doc3, mock_doc4], total=4
-    )
-    store.store_index.search = MagicMock(return_value=mock_search_result)
+    # FT.AGGREGATE ... GROUPBY @prefix returns one row per distinct prefix.
+    prefixes = [
+        "test.documents.public",
+        "test.documents.private",
+        "test.images.public",
+        "prod.documents.public",
+    ]
+    mock_aggregate_result = MagicMock(rows=[[b"prefix", p.encode()] for p in prefixes])
+    store.store_index.aggregate = MagicMock(return_value=mock_aggregate_result)
 
     list_ops = [
         (

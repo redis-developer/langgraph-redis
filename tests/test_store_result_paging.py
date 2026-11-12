@@ -209,3 +209,132 @@ async def test_async_list_namespaces_not_hidden_by_crowded_namespace(
     await async_store.aput(("quiet",), "only", {"v": 1})
 
     assert await async_store.alist_namespaces() == [("crowded",), ("quiet",)]
+
+
+def _crowd_out_with_duplicates(client: Redis, ns: tuple[str, ...]) -> None:
+    """Write duplicate store documents directly so a GET over-matches.
+
+    Each item gets one copy and ``k0`` gets N more. A batched GET for
+    ``k0``..``k{N-1}`` then matches about 3N documents for N keys. FT.SEARCH
+    scores a key matched by many documents lower, so the copies of
+    ``k1``..``k{N-1}`` fill a page sized to the number of keys and ``k0``
+    falls off it unless the store fetches every match.
+    """
+    prefix = ".".join(ns)
+    docs = {}
+    for raw_key in client.scan_iter(match="store:*"):
+        doc = client.json().get(raw_key)
+        if doc and doc.get("prefix") == prefix:
+            docs[doc["key"]] = doc
+    assert len(docs) == N
+    for key, doc in docs.items():
+        client.json().set(f"store:dup-{key}", "$", doc)
+    for i in range(N):
+        client.json().set(f"store:dup-k0-{i}", "$", docs["k0"])
+
+
+def test_batch_get_survives_more_matches_than_requested_keys(
+    sync_store: RedisStore, clean_redis_url: str
+) -> None:
+    """Every requested key is returned even when extra documents match.
+
+    Duplicate documents for one key can exist, for example after concurrent
+    puts. They must not push other keys out of the result.
+    """
+    ns = ("dupes",)
+    for i in range(N):
+        sync_store.put(ns, f"k{i}", {"i": i})
+    client = Redis.from_url(clean_redis_url)
+    try:
+        _crowd_out_with_duplicates(client, ns)
+    finally:
+        client.close()
+
+    results = sync_store.batch([GetOp(ns, f"k{i}") for i in range(N)])
+
+    assert [r.value["i"] if r else None for r in results] == list(range(N))
+
+
+async def test_async_batch_get_survives_more_matches_than_requested_keys(
+    async_store: AsyncRedisStore, clean_redis_url: str
+) -> None:
+    ns = ("dupes",)
+    for i in range(N):
+        await async_store.aput(ns, f"k{i}", {"i": i})
+    client = Redis.from_url(clean_redis_url)
+    try:
+        _crowd_out_with_duplicates(client, ns)
+    finally:
+        client.close()
+
+    results = await async_store.abatch([GetOp(ns, f"k{i}") for i in range(N)])
+
+    assert [r.value["i"] if r else None for r in results] == list(range(N))
+
+
+@pytest.fixture
+def low_search_result_cap(clean_redis_url: str) -> Iterator[None]:
+    """Lower search-max-search-results to 10 for one test, then restore it.
+
+    10 is the lowest cap at which puts still work, since their lookups use
+    FT.SEARCH's default LIMIT of 10.
+    """
+    client = Redis.from_url(clean_redis_url)
+    try:
+        original = client.config_get("search-max-search-results")[
+            "search-max-search-results"
+        ]
+        client.config_set("search-max-search-results", 10)
+        yield
+    finally:
+        client.config_set("search-max-search-results", original)
+        client.close()
+
+
+@pytest.mark.usefixtures("low_search_result_cap")
+def test_list_namespaces_not_bound_by_search_result_cap(
+    sync_store: RedisStore,
+) -> None:
+    """Listing more namespaces than search-max-search-results still works."""
+    expected = [(f"ns{i:02d}",) for i in range(N)]
+    for ns in expected:
+        sync_store.put(ns, "doc", {"v": 1})
+
+    assert sync_store.list_namespaces() == expected
+
+
+@pytest.mark.usefixtures("low_search_result_cap")
+async def test_async_list_namespaces_not_bound_by_search_result_cap(
+    async_store: AsyncRedisStore,
+) -> None:
+    expected = [(f"ns{i:02d}",) for i in range(N)]
+    for ns in expected:
+        await async_store.aput(ns, "doc", {"v": 1})
+
+    assert await async_store.alist_namespaces() == expected
+
+
+async def test_async_list_namespaces_paginates_over_all_namespaces(
+    async_store: AsyncRedisStore,
+) -> None:
+    expected = [(f"ns{i:02d}",) for i in range(N)]
+    for ns in expected:
+        await async_store.aput(ns, "doc", {"v": 1})
+
+    assert await async_store.alist_namespaces(limit=5, offset=20) == expected[20:25]
+
+
+async def test_async_batch_get_missing_keys_still_return_none(
+    async_store: AsyncRedisStore,
+) -> None:
+    ns = ("sparse",)
+    for i in range(0, N, 2):
+        await async_store.aput(ns, f"k{i}", {"i": i})
+
+    results = await async_store.abatch([GetOp(ns, f"k{i}") for i in range(N)])
+
+    for i, r in enumerate(results):
+        if i % 2 == 0:
+            assert r is not None and r.value == {"i": i}
+        else:
+            assert r is None

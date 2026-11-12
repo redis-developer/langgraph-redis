@@ -22,9 +22,10 @@ from langgraph.store.base import (
 )
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 from redis.asyncio import Redis as AsyncRedis
+from redis.commands.search.aggregation import AggregateRequest
 from redis.commands.search.query import Query
 from redisvl.index import AsyncSearchIndex
-from redisvl.query import FilterQuery, VectorQuery
+from redisvl.query import VectorQuery
 from redisvl.redis.connection import RedisConnectionFactory
 from redisvl.utils.token_escaper import TokenEscaper
 from ulid import ULID
@@ -50,9 +51,6 @@ from .token_unescaper import TokenUnescaper
 _token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
-
-# Initial FT.SEARCH page size when listing namespaces; see ``_search_all``.
-_LIST_NAMESPACES_PAGE_SIZE = 1000
 
 
 class AsyncRedisStore(
@@ -397,15 +395,17 @@ class AsyncRedisStore(
             self.abatch(ops), asyncio.get_event_loop()
         ).result()
 
-    async def _search_all(self, query: Query, page_size: int) -> Any:
-        """Run ``query`` against the store index and return every match.
+    async def _search_all(self, query: Query, initial_limit: int) -> Any:
+        """Run ``query`` against the store index and return all its matches.
 
         FT.SEARCH returns only the first 10 documents unless the query sets a
         limit, which silently truncates reads that need every match. Ask for
-        ``page_size`` documents first and, if the server reports more matches
-        than that, repeat the search with a limit covering all of them.
+        ``initial_limit`` documents first and, if the server reports more
+        matches than that, repeat the search once with a limit covering the
+        reported total. A limit above the server's search-max-search-results
+        raises rather than truncating.
         """
-        res = await self.store_index.search(query.paging(0, max(page_size, 1)))
+        res = await self.store_index.search(query.paging(0, max(initial_limit, 1)))
         if res.total > len(res.docs):
             res = await self.store_index.search(query.paging(0, res.total))
         return res
@@ -960,15 +960,22 @@ class AsyncRedisStore(
                 if conditions:
                     base_query = " ".join(conditions)
 
-            # Execute search with return_fields=["prefix"] to get just namespaces
-            query = FilterQuery(filter_expression=base_query, return_fields=["prefix"])
-            res = await self._search_all(query, _LIST_NAMESPACES_PAGE_SIZE)
+            # Group by prefix on the server so Redis returns each namespace once.
+            # Unlike FT.SEARCH, FT.AGGREGATE has no default LIMIT of 10 and is
+            # not bound by search-max-search-results, so no namespace is
+            # dropped however many items the store holds.
+            request = AggregateRequest(base_query).group_by(["@prefix"])
+            res = await self.store_index.aggregate(request)
 
             # Extract unique namespaces
             namespaces = set()
-            for doc in res.docs:
-                if hasattr(doc, "prefix"):
-                    ns = tuple(_token_unescaper.unescape(doc.prefix).split("."))
+            for row in res.rows:
+                fields = dict(zip(row[::2], row[1::2]))
+                prefix = fields.get(b"prefix", fields.get("prefix"))
+                if prefix is not None:
+                    if isinstance(prefix, bytes):
+                        prefix = prefix.decode()
+                    ns = tuple(_token_unescaper.unescape(prefix).split("."))
                     # Apply max_depth if specified
                     if op.max_depth is not None:
                         ns = ns[: op.max_depth]
