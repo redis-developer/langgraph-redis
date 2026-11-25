@@ -79,8 +79,9 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
     3. Handles Interrupt objects with custom serialization/deserialization
     4. Applies parent's _reviver for security-checked object reconstruction
 
-    Reads accept legacy ``json`` and newer ``redis-json-typed`` payloads.
-    Writes retain the legacy format until the separate writer upgrade.
+    New JSON payloads use ``redis-json-typed`` so typed-value envelopes are only
+    interpreted in data written with escaping enabled. Legacy ``json`` payloads
+    retain their previous marker semantics.
 
     In checkpoint 3.0, the serializer API uses only dumps_typed/loads_typed
     with tuple[str, bytes] signatures (changed from tuple[str, str] in 2.x).
@@ -297,6 +298,10 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             }
             return self._encode_constructor_envelope(type(obj), kwargs=processed_dict)
         elif isinstance(obj, dict):
+            # Escape caller dictionaries before introducing our own envelopes.
+            # Upstream msgpack restores the literal map without interpreting keys.
+            if _is_typed_envelope(obj):
+                return self._encode_typed_value(obj)
             # RedisJSON requires string object keys. During msgpack-to-RedisJSON
             # normalization, preserve non-string keys in a typed envelope instead
             # of allowing orjson.OPT_NON_STR_KEYS to coerce or merge them.
@@ -348,7 +353,7 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
                 processed_obj = self._preprocess_redis_json(obj)
                 # Try orjson first with custom default handler
                 json_bytes = orjson.dumps(processed_obj, default=self._default_handler)
-                return "json", json_bytes
+                return REDIS_TYPED_JSON_TYPE, json_bytes
             except (TypeError, orjson.JSONEncodeError):
                 # Fall back to parent's msgpack serialization for bytes in nested structures
                 return super().dumps_typed(obj)

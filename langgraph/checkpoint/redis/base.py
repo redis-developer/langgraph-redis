@@ -446,7 +446,7 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
         type_, data = self.serde.dumps_typed(checkpoint)
 
         # Decode the serialized data - handle both JSON and msgpack
-        if type_ == "json":
+        if type_ in (LEGACY_JSON_TYPE, REDIS_TYPED_JSON_TYPE):
             checkpoint_data = cast(dict, orjson.loads(data))
         else:
             checkpoint_data = cast(dict, self.serde.loads_typed((type_, data)))
@@ -457,6 +457,9 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                 checkpoint_data = cast(
                     dict, self._msgpack_to_redis_json(checkpoint_data)
                 )
+                # The persisted representation is JSON produced by the new
+                # normalizer, even though serialization fell back to msgpack.
+                type_ = REDIS_TYPED_JSON_TYPE
 
         # Ensure channel_versions are always strings to fix issue #40
         if "channel_versions" in checkpoint_data:
@@ -552,14 +555,6 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
             if "__bytes__" in obj and len(obj) == 1:
                 # Decode base64-encoded bytes
                 return self._decode_blob(obj["__bytes__"])
-
-            # Delegate lossless typed-value envelopes to the serializer.
-            if obj.get("__redis_jsonplus_typed__") is True:
-                if hasattr(self.serde, "_revive_if_needed"):
-                    revived = {
-                        k: self._recursive_deserialize(v) for k, v in obj.items()
-                    }
-                    return self.serde._revive_if_needed(revived)
 
             # Delegate _DeltaSnapshot markers to the serializer (issue #201).
             if obj.get("__delta_snapshot__") is True:
