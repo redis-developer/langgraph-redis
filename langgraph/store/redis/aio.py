@@ -69,6 +69,7 @@ from langgraph.store.redis.base import (
 )
 
 from ._redisvl_compat import _tag_escaper
+from .search_index import AsyncStoreSearchIndex
 from .token_unescaper import TokenUnescaper
 
 _token_unescaper = TokenUnescaper()
@@ -225,10 +226,9 @@ class AsyncRedisStore(
 
         attempted: set[str] = set()
         while True:
+            # Through the store index, which parses RESP2 and RESP3 replies alike
             request = self._missing_sort_field_request()
-            # redis-py's annotation for the async aggregate() leaves out
-            # AggregateRequest, which it accepts as the sync one does.
-            rows = (await search.aggregate(request)).rows  # type: ignore[arg-type]
+            rows = (await self.store_index.aggregate(request)).rows
             backfill = [
                 (key, doc_id)
                 for key, doc_id in self._sort_field_backfill(rows)
@@ -460,12 +460,12 @@ class AsyncRedisStore(
         """Async indices over the schemas BaseRedisStore built. Called from
         BaseRedisStore.__init__, so the base never wraps this store's async
         client in a sync SearchIndex (redisvl >= 0.28 refuses that)."""
-        self.store_index = AsyncSearchIndex.from_dict(
+        self.store_index = AsyncStoreSearchIndex.from_dict(
             self.store_schema, redis_client=self._redis
         )
         if self.vector_schema is not None:
             try:
-                self.vector_index = AsyncSearchIndex.from_dict(
+                self.vector_index = AsyncStoreSearchIndex.from_dict(
                     self.vector_schema, redis_client=self._redis
                 )
             except Exception as e:

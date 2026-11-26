@@ -51,6 +51,7 @@ from redisvl.utils.token_escaper import TokenEscaper
 from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
 
 from ._redisvl_compat import _tag_escaper
+from .search_index import StoreSearchIndex
 from .token_unescaper import TokenUnescaper
 from .types import IndexType, RedisClientType
 
@@ -688,14 +689,15 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     def create_indexes(self) -> None:
         """Instantiate the search indices for the built schemas.
 
-        The sync store uses redisvl's SearchIndex; AsyncRedisStore overrides
-        this with AsyncSearchIndex. Construction only — nothing is created in
+        The sync store uses StoreSearchIndex, a redisvl SearchIndex that reads
+        RESP2 and RESP3 replies alike; AsyncRedisStore overrides this with
+        AsyncStoreSearchIndex. Construction only — nothing is created in
         Redis until setup()."""
-        self.store_index = SearchIndex.from_dict(  # type: ignore[assignment]
+        self.store_index = StoreSearchIndex.from_dict(  # type: ignore[assignment]
             self.store_schema, redis_client=self._redis
         )
         if self.vector_schema is not None:
-            self.vector_index = SearchIndex.from_dict(  # type: ignore[assignment]
+            self.vector_index = StoreSearchIndex.from_dict(  # type: ignore[assignment]
                 self.vector_schema, redis_client=self._redis
             )
 

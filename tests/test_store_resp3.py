@@ -1,0 +1,306 @@
+"""The store on a client that speaks RESP3 (``protocol=3``).
+
+Under RESP3, redis-py hands back FT.SEARCH and FT.AGGREGATE replies as the raw
+maps Redis sends (``{"results": [...], "total_results": n, ...}``, and
+``[map, cursor_id]`` for a cursor read) instead of parsing them into ``Result``
+and ``AggregateResult``. The store read ``.docs``, ``.rows`` and ``.cursor``
+off those replies, so ``setup()`` failed in the sort-field backfill and every
+put, get, search, delete and list_namespaces failed after it.
+
+Each test runs on RESP3 with and without ``decode_responses``, since the two
+give the map's keys and values as ``str`` or ``bytes``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, AsyncIterator, Iterator
+
+import pytest
+from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
+from testcontainers.redis import RedisContainer
+
+import langgraph.store.redis.base as store_base
+from langgraph.store.redis import AsyncRedisStore, RedisStore
+from tests.embed_test_utils import CharacterEmbeddings
+
+RESP3_CLIENTS = [
+    pytest.param({"protocol": 3}, id="resp3-bytes"),
+    pytest.param({"protocol": 3, "decode_responses": True}, id="resp3-str"),
+]
+
+
+@pytest.fixture(scope="module")
+def resp3_redis_container() -> Iterator[RedisContainer]:
+    """A Redis 8 container of this module's own, named apart from the
+    session-scoped ``redis_container``/``redis_url`` fixtures so this module
+    never tears down the shared container."""
+    container = RedisContainer("redis:8")
+    container.start()
+    try:
+        yield container
+    finally:
+        container.stop()
+
+
+@pytest.fixture(scope="module")
+def resp3_redis_url(resp3_redis_container: RedisContainer) -> str:
+    host = resp3_redis_container.get_container_host_ip()
+    port = resp3_redis_container.get_exposed_port(6379)
+    return f"redis://{host}:{port}"
+
+
+@pytest.fixture(autouse=True)
+def _clean_redis(resp3_redis_url: str) -> Iterator[None]:
+    client = Redis.from_url(resp3_redis_url)
+    client.flushall()
+    yield
+    client.close()
+
+
+@pytest.fixture(params=RESP3_CLIENTS)
+def resp3_client(
+    request: pytest.FixtureRequest, resp3_redis_url: str
+) -> Iterator[Redis]:
+    client = Redis.from_url(resp3_redis_url, **request.param)
+    assert client.connection_pool.connection_kwargs["protocol"] == 3
+    yield client
+    client.close()
+
+
+@pytest.fixture(params=RESP3_CLIENTS)
+async def aresp3_client(
+    request: pytest.FixtureRequest, resp3_redis_url: str
+) -> AsyncIterator[AsyncRedis]:
+    client = AsyncRedis.from_url(resp3_redis_url, **request.param)
+    yield client
+    await client.aclose()
+
+
+def _vector_index_config() -> dict[str, Any]:
+    embeddings = CharacterEmbeddings(dims=4)
+    return {
+        "dims": embeddings.dims,
+        "embed": embeddings,
+        "distance_type": "cosine",
+        "fields": ["text"],
+    }
+
+
+def _strip_sort_field(resp3_redis_url: str) -> None:
+    """Remove the sort field from every store document, as documents written
+    by releases before it existed lack it."""
+    client = Redis.from_url(resp3_redis_url)
+    try:
+        for key in client.scan_iter("store:*"):
+            client.json().delete(key, f"$.{store_base.STORE_SORT_FIELD}")
+    finally:
+        client.close()
+
+
+# --- sync -------------------------------------------------------------------
+
+
+def test_resp3_setup_put_get_search_list_and_delete(resp3_client: Redis) -> None:
+    store = RedisStore(resp3_client)
+    store.setup()
+
+    store.put(("users", "alice"), "prefs", {"theme": "dark", "n": 1})
+    store.put(("users", "bob"), "prefs", {"theme": "light", "n": 2})
+    store.put(("docs",), "readme", {"title": "hello"})
+
+    item = store.get(("users", "alice"), "prefs")
+    assert item is not None
+    assert item.value == {"theme": "dark", "n": 1}
+    assert store.get(("users", "alice"), "missing") is None
+
+    found = store.search(("users",))
+    assert sorted(r.namespace for r in found) == [
+        ("users", "alice"),
+        ("users", "bob"),
+    ]
+    filtered = store.search(("users",), filter={"theme": "light"})
+    assert [(r.namespace, r.value) for r in filtered] == [
+        (("users", "bob"), {"theme": "light", "n": 2})
+    ]
+    ranged = store.search(("users",), filter={"n": {"$gte": 2}})
+    assert [r.key for r in ranged] == ["prefs"]
+    assert ranged[0].namespace == ("users", "bob")
+
+    assert store.list_namespaces() == [
+        ("docs",),
+        ("users", "alice"),
+        ("users", "bob"),
+    ]
+    assert store.list_namespaces(prefix=("users",), max_depth=1) == [("users",)]
+
+    # An overwrite replaces the item rather than adding a second one
+    store.put(("users", "alice"), "prefs", {"theme": "solarized", "n": 3})
+    assert store.get(("users", "alice"), "prefs").value["theme"] == "solarized"
+    assert len(store.search(("users", "alice"))) == 1
+
+    store.delete(("users", "alice"), "prefs")
+    assert store.get(("users", "alice"), "prefs") is None
+    assert store.list_namespaces() == [("docs",), ("users", "bob")]
+
+
+def test_resp3_setup_backfills_documents_missing_the_sort_field(
+    resp3_client: Redis, resp3_redis_url: str
+) -> None:
+    store = RedisStore(resp3_client)
+    store.setup()
+    for i in range(5):
+        store.put(("ns", str(i)), "k", {"i": i})
+    _strip_sort_field(resp3_redis_url)
+
+    RedisStore(resp3_client).setup()
+
+    raw = Redis.from_url(resp3_redis_url, decode_responses=True)
+    try:
+        keys = list(raw.scan_iter("store:*"))
+        assert len(keys) == 5
+        for key in keys:
+            doc_id = raw.json().get(key, f"$.{store_base.STORE_SORT_FIELD}")
+            assert doc_id == [key.split(":", 1)[1]]
+    finally:
+        raw.close()
+    assert RedisStore(resp3_client).list_namespaces() == [
+        ("ns", str(i)) for i in range(5)
+    ]
+
+
+def test_resp3_filtered_search_reads_past_the_first_cursor_page(
+    resp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One document per cursor read, so the filter has to follow the cursor
+    monkeypatch.setattr(store_base, "FILTER_READ_SIZE", 1)
+    store = RedisStore(resp3_client)
+    store.setup()
+    for i in range(6):
+        store.put(("items",), f"k{i}", {"even": i % 2 == 0, "i": i})
+
+    results = store.search(("items",), filter={"even": True}, limit=10)
+    assert sorted(r.value["i"] for r in results) == [0, 2, 4]
+
+    page = store.search(("items",), filter={"even": False}, offset=1, limit=1)
+    assert len(page) == 1 and page[0].value["even"] is False
+
+
+def test_resp3_vector_search(resp3_client: Redis) -> None:
+    store = RedisStore(resp3_client, index=_vector_index_config())
+    store.setup()
+    store.put(("docs",), "a", {"text": "hello world"})
+    store.put(("docs",), "b", {"text": "goodbye moon"})
+    store.put(("other",), "c", {"text": "hello world"})
+
+    results = store.search(("docs",), query="hello world")
+    assert [r.key for r in results][0] == "a"
+    assert {r.key for r in results} == {"a", "b"}
+    assert all(r.score is not None for r in results)
+
+    store.put(("docs",), "a", {"text": "goodbye moon"})
+    assert len(store.search(("docs",), query="hello")) == 2
+
+
+# --- async ------------------------------------------------------------------
+
+
+async def test_async_resp3_setup_put_get_search_list_and_delete(
+    aresp3_client: AsyncRedis,
+) -> None:
+    store = AsyncRedisStore(redis_client=aresp3_client)
+    await store.setup()
+
+    await store.aput(("users", "alice"), "prefs", {"theme": "dark", "n": 1})
+    await store.aput(("users", "bob"), "prefs", {"theme": "light", "n": 2})
+    await store.aput(("docs",), "readme", {"title": "hello"})
+
+    item = await store.aget(("users", "alice"), "prefs")
+    assert item is not None
+    assert item.value == {"theme": "dark", "n": 1}
+    assert await store.aget(("users", "alice"), "missing") is None
+
+    found = await store.asearch(("users",))
+    assert sorted(r.namespace for r in found) == [
+        ("users", "alice"),
+        ("users", "bob"),
+    ]
+    filtered = await store.asearch(("users",), filter={"theme": "light"})
+    assert [(r.namespace, r.value) for r in filtered] == [
+        (("users", "bob"), {"theme": "light", "n": 2})
+    ]
+    ranged = await store.asearch(("users",), filter={"n": {"$gte": 2}})
+    assert [r.namespace for r in ranged] == [("users", "bob")]
+
+    assert await store.alist_namespaces() == [
+        ("docs",),
+        ("users", "alice"),
+        ("users", "bob"),
+    ]
+    assert await store.alist_namespaces(prefix=("users",), max_depth=1) == [("users",)]
+
+    await store.aput(("users", "alice"), "prefs", {"theme": "solarized", "n": 3})
+    updated = await store.aget(("users", "alice"), "prefs")
+    assert updated is not None and updated.value["theme"] == "solarized"
+    assert len(await store.asearch(("users", "alice"))) == 1
+
+    await store.adelete(("users", "alice"), "prefs")
+    assert await store.aget(("users", "alice"), "prefs") is None
+    assert await store.alist_namespaces() == [("docs",), ("users", "bob")]
+
+
+async def test_async_resp3_setup_backfills_documents_missing_the_sort_field(
+    aresp3_client: AsyncRedis, resp3_redis_url: str
+) -> None:
+    store = AsyncRedisStore(redis_client=aresp3_client)
+    await store.setup()
+    for i in range(5):
+        await store.aput(("ns", str(i)), "k", {"i": i})
+    _strip_sort_field(resp3_redis_url)
+
+    await AsyncRedisStore(redis_client=aresp3_client).setup()
+
+    raw = Redis.from_url(resp3_redis_url, decode_responses=True)
+    try:
+        keys = list(raw.scan_iter("store:*"))
+        assert len(keys) == 5
+        for key in keys:
+            doc_id = raw.json().get(key, f"$.{store_base.STORE_SORT_FIELD}")
+            assert doc_id == [key.split(":", 1)[1]]
+    finally:
+        raw.close()
+    assert await AsyncRedisStore(redis_client=aresp3_client).alist_namespaces() == [
+        ("ns", str(i)) for i in range(5)
+    ]
+
+
+async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
+    aresp3_client: AsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_base, "FILTER_READ_SIZE", 1)
+    store = AsyncRedisStore(redis_client=aresp3_client)
+    await store.setup()
+    for i in range(6):
+        await store.aput(("items",), f"k{i}", {"even": i % 2 == 0, "i": i})
+
+    results = await store.asearch(("items",), filter={"even": True}, limit=10)
+    assert sorted(r.value["i"] for r in results) == [0, 2, 4]
+
+    page = await store.asearch(("items",), filter={"even": False}, offset=1, limit=1)
+    assert len(page) == 1 and page[0].value["even"] is False
+
+
+async def test_async_resp3_vector_search(aresp3_client: AsyncRedis) -> None:
+    store = AsyncRedisStore(redis_client=aresp3_client, index=_vector_index_config())
+    await store.setup()
+    await store.aput(("docs",), "a", {"text": "hello world"})
+    await store.aput(("docs",), "b", {"text": "goodbye moon"})
+    await store.aput(("other",), "c", {"text": "hello world"})
+
+    results = await store.asearch(("docs",), query="hello world")
+    assert [r.key for r in results][0] == "a"
+    assert {r.key for r in results} == {"a", "b"}
+    assert all(r.score is not None for r in results)
+
+    await store.aput(("docs",), "a", {"text": "goodbye moon"})
+    assert len(await store.asearch(("docs",), query="hello")) == 2

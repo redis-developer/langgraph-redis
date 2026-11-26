@@ -204,7 +204,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
         attempted: set[str] = set()
         while True:
-            rows = search.aggregate(self._missing_sort_field_request()).rows
+            # Through the store index, which parses RESP2 and RESP3 replies alike
+            rows = self.store_index.aggregate(self._missing_sort_field_request()).rows
             backfill = [
                 (key, doc_id)
                 for key, doc_id in self._sort_field_backfill(rows)
