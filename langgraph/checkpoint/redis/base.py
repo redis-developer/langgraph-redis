@@ -31,6 +31,7 @@ from langgraph.checkpoint.redis.util import (
 )
 
 from .jsonplus_redis import (
+    JSON_TYPES,
     LEGACY_JSON_TYPE,
     REDIS_TYPED_JSON_TYPE,
     JsonPlusRedisSerializer,
@@ -411,7 +412,7 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
         type_, data = self.serde.dumps_typed(checkpoint)
 
         # Decode the serialized data - handle both JSON and msgpack
-        if type_ in (LEGACY_JSON_TYPE, REDIS_TYPED_JSON_TYPE):
+        if type_ in JSON_TYPES:
             checkpoint_data = cast(dict, orjson.loads(data))
         else:
             checkpoint_data = cast(dict, self.serde.loads_typed((type_, data)))
