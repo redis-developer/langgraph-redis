@@ -56,10 +56,12 @@ from langgraph.store.redis.base import (
     _indexing_done,
     _is_missing_index,
     _matches_filter,
+    _matching_prefix_docs,
     _namespace_to_text,
     _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
+    _search_cleanup_candidates,
 )
 
 from .token_unescaper import TokenUnescaper
@@ -510,23 +512,31 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
             query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
-            results = self.store_index.search(query)
+            results = _search_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:
-                for doc in results.docs:
+                for doc in _matching_prefix_docs(results.docs, namespace):
                     self._redis.delete(doc.id)
                 if self.index_config:
-                    vector_results = self.vector_index.search(query)
-                    for doc_vec in vector_results.docs:
+                    vector_results = _search_cleanup_candidates(
+                        self.vector_index, query
+                    )
+                    for doc_vec in _matching_prefix_docs(
+                        vector_results.docs, namespace
+                    ):
                         self._redis.delete(doc_vec.id)
             else:
                 pipeline = self._redis.pipeline(transaction=True)
-                for doc in results.docs:
+                for doc in _matching_prefix_docs(results.docs, namespace):
                     pipeline.delete(doc.id)
 
                 if self.index_config:
-                    vector_results = self.vector_index.search(query)
-                    for doc_vec in vector_results.docs:
+                    vector_results = _search_cleanup_candidates(
+                        self.vector_index, query
+                    )
+                    for doc_vec in _matching_prefix_docs(
+                        vector_results.docs, namespace
+                    ):
                         pipeline.delete(doc_vec.id)
 
                 if pipeline.command_stack:

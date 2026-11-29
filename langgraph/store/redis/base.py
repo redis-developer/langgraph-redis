@@ -38,6 +38,7 @@ from langgraph.store.base import (
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.aggregation import AggregateRequest
+from redis.commands.search.query import Query
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
 from redisvl.query.filter import Tag, Text
@@ -801,31 +802,17 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     ) -> tuple[
         list[RedisDocument], Optional[tuple[str, list[tuple[str, str, str, str]]]]
     ]:
+        """Prepare documents and embedding inputs without Redis I/O."""
         # Last-write wins
         dedupped_ops: dict[tuple[tuple[str, ...], str], PutOp] = {}
         for _, op in put_ops:
             dedupped_ops[(op.namespace, op.key)] = op
 
-        inserts: list[PutOp] = []
-        deletes: list[PutOp] = []
-        for op in dedupped_ops.values():
-            if op.value is None:
-                deletes.append(op)
-            else:
-                inserts.append(op)
+        inserts = [op for op in dedupped_ops.values() if op.value is not None]
 
         operations: list[RedisDocument] = []
         embedding_request = None
         to_embed: list[tuple[str, str, str, str]] = []
-
-        if deletes:
-            # Delete matching documents
-            for op in deletes:
-                prefix = _namespace_to_text(op.namespace)
-                query = f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
-                results = self.store_index.search(query)
-                for doc in results.docs:
-                    self._redis.delete(doc.id)
 
         # Handle inserts
         if inserts:
@@ -976,6 +963,20 @@ def _namespace_to_text(
     ns_text = _token_escaper.escape(".".join(namespace))
 
     return ns_text
+
+
+def _matching_prefix_docs(docs: Iterable[Any], prefix: str) -> Iterable[Any]:
+    """Keep deletion candidates that belong to the exact namespace prefix."""
+    return (doc for doc in docs if getattr(doc, "prefix", None) == prefix)
+
+
+def _search_cleanup_candidates(index: SearchIndex, query_text: str) -> Any:
+    """Return every cleanup candidate instead of Redis's default first 10."""
+    query = Query(query_text).return_field("prefix")
+    results = index.search(query)
+    if results.total > len(results.docs):
+        results = index.search(query.paging(0, results.total))
+    return results
 
 
 def _decode_ns(ns: str) -> tuple[str, ...]:

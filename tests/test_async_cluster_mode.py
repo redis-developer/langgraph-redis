@@ -207,7 +207,7 @@ async def test_async_cluster_mode_behavior_differs(
 
     async_cluster_store = AsyncRedisStore(redis_client=mock_async_redis_cluster_client)
     mock_index_cluster = AsyncMock()
-    mock_index_cluster.search = AsyncMock(return_value=MagicMock(docs=[]))
+    mock_index_cluster.search = AsyncMock(return_value=MagicMock(docs=[], total=0))
     mock_index_cluster.load = AsyncMock(return_value=None)
     mock_index_cluster.query = AsyncMock(return_value=[])  # For vector search mocks
     mock_index_cluster.create = AsyncMock(return_value=None)  # For setup
@@ -236,7 +236,7 @@ async def test_async_cluster_mode_behavior_differs(
     async_non_cluster_store = AsyncRedisStore(redis_client=mock_async_redis_client)
     # Mock indices for async_non_cluster_store
     mock_index_non_cluster = AsyncMock()
-    mock_index_non_cluster.search = AsyncMock(return_value=MagicMock(docs=[]))
+    mock_index_non_cluster.search = AsyncMock(return_value=MagicMock(docs=[], total=0))
     mock_index_non_cluster.load = AsyncMock(return_value=None)
     mock_index_non_cluster.query = AsyncMock(return_value=[])
     mock_index_non_cluster.create = AsyncMock(return_value=None)
