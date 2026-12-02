@@ -30,11 +30,13 @@ from redisvl.exceptions import RedisSearchError
 from redisvl.index import SearchIndex
 from redisvl.query import FilterQuery, VectorQuery
 from redisvl.redis.connection import RedisConnectionFactory
+from redisvl.schema import StorageType
 from ulid import ULID
 
 from langgraph.checkpoint.redis.util import unwrap_connection_errors
 from langgraph.store.redis.aio import AsyncRedisStore
 from langgraph.store.redis.base import (
+    _BACKFILL_HASH_NAMESPACE,
     REBUILD_LOCK_SECONDS,
     REBUILD_WARNING,
     REDIS_KEY_SEPARATOR,
@@ -55,8 +57,11 @@ from langgraph.store.redis.base import (
     _indexing_done,
     _is_missing_index,
     _matches_filter,
+    _matches_namespace_conditions,
     _matching_prefix_docs,
+    _namespace_backfill_pattern,
     _namespace_to_text,
+    _namespace_values,
     _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
@@ -66,9 +71,6 @@ from langgraph.store.redis.base import (
 )
 
 from ._redisvl_compat import _tag_escaper
-from .token_unescaper import TokenUnescaper
-
-_token_unescaper = TokenUnescaper()
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +164,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         """Create the store's search indexes, or bring existing ones up to date.
 
         Safe to call on every start. An index created by a release before the
-        namespace field used STOPWORDS 0 / NOSTEM is rebuilt once: its
+        namespace fields supported case-sensitive reads is rebuilt once: its
         definition is dropped and recreated, the stored items are kept, and
         this waits (up to ``REINDEX_WAIT_SECONDS``) for Redis to re-index them.
         Pause other writers to the store while that one-time rebuild runs.
@@ -239,7 +241,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
     def _create_or_rebuild_index(self, index: SearchIndex) -> None:
         """Create ``index``, or rebuild it if an earlier release created it
-        without STOPWORDS 0 / NOSTEM on ``prefix``, then wait for indexing.
+        without the current namespace fields, then wait for indexing.
 
         The rebuild drops only the index definition (never the documents) and
         Redis re-indexes the existing documents in the background. Several
@@ -247,7 +249,10 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         lock, after re-reading the index, so a process that saw the old index
         cannot drop one another process has just rebuilt.
         """
-        if self._index_outdated(index):
+        outdated = self._index_outdated(index)
+        if outdated or not index.exists():
+            self._backfill_namespace_tags(index)
+        if outdated:
             # Decide again under the lock: another process may have rebuilt
             # the index while this one waited, and must not lose it.
             with self._redis.lock(
@@ -270,8 +275,36 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         self._create_index(index)
         self._wait_for_indexing(index)
 
+    def _backfill_namespace_tags(self, index: SearchIndex) -> None:
+        """Give existing items/vectors the namespace tags before rebuilding."""
+        is_hash = index.storage_type == StorageType.HASH
+        for key in self._redis.scan_iter(
+            match=_namespace_backfill_pattern(index.prefix),
+            count=STORE_SEARCH_PAGE_SIZE,
+            _type="hash" if is_hash else "ReJSON-RL",
+        ):
+            if is_hash:
+                prefix = self._redis.hget(key, "prefix")
+                if prefix is not None:
+                    prefix = prefix.decode() if isinstance(prefix, bytes) else prefix
+                    values = _namespace_values(_decode_ns(prefix))
+                    args = [arg for pair in values.items() for arg in pair]
+                    self._redis.eval(_BACKFILL_HASH_NAMESPACE, 1, key, *args)
+            else:
+                prefixes = self._redis.json().get(key, "$.prefix")
+                if not prefixes:
+                    continue
+                try:
+                    for field, value in _namespace_values(
+                        _decode_ns(prefixes[0])
+                    ).items():
+                        self._redis.json().set(key, f"$.{field}", value, nx=True)
+                except ResponseError:
+                    if self._redis.exists(key):
+                        raise
+
     def _index_outdated(self, index: SearchIndex) -> bool:
-        """Whether ``index`` exists and predates STOPWORDS 0 / NOSTEM."""
+        """Whether ``index`` exists and needs the namespace schema upgrade."""
         try:
             return index.exists() and not _index_is_current(index.info())
         except RedisSearchError as e:
@@ -389,24 +422,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         results: list[Result],
     ) -> None:
         """Execute list namespaces operations in batch."""
-        for idx, op in list_ops:
-            # Construct base query for namespace search
-            base_query = "*"  # Start with all documents
-            if op.match_conditions:
-                conditions = []
-                for condition in op.match_conditions:
-                    if condition.match_type == "prefix":
-                        prefix = _namespace_to_text(
-                            condition.path, handle_wildcards=True
-                        )
-                        conditions.append(f"@prefix:{prefix}*")
-                    elif condition.match_type == "suffix":
-                        suffix = _namespace_to_text(
-                            condition.path, handle_wildcards=True
-                        )
-                        conditions.append(f"@prefix:*{suffix}")
-                if conditions:
-                    base_query = " ".join(conditions)
+        for (idx, op), (base_query, _) in zip(
+            list_ops, self._get_batch_list_namespaces_queries(list_ops)
+        ):
 
             # Execute search with return_fields=["prefix"] to get just namespaces
             query = FilterQuery(filter_expression=base_query, return_fields=["prefix"])
@@ -415,7 +433,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
             namespaces = set()
             for doc in self._search_all(query):
                 if "prefix" in doc:
-                    ns = tuple(_token_unescaper.unescape(doc["prefix"]).split("."))
+                    ns = _decode_ns(doc["prefix"])
+                    if not _matches_namespace_conditions(ns, op.match_conditions):
+                        continue
                     # Apply max_depth if specified
                     if op.max_depth is not None:
                         ns = ns[: op.max_depth]
@@ -630,6 +650,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 vector_docs.append(
                     {
                         "prefix": ns,
+                        **_namespace_values(_decode_ns(ns)),
                         "key": key,
                         "field_name": path,
                         "embedding": embedding_value,
@@ -707,16 +728,20 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
         # Process each search operation
         for (idx, op), (query_str, params, limit, offset) in zip(search_ops, queries):
+            if limit == 0:
+                results[idx] = []
+                continue
             if op.query and idx in query_vectors:
                 # Vector similarity search
                 vector = query_vectors[idx]
                 vector_query = VectorQuery(
                     vector=vector.tolist() if hasattr(vector, "tolist") else vector,
                     vector_field_name="embedding",
-                    filter_expression=f"@prefix:{_namespace_to_text(op.namespace_prefix)}*",
+                    filter_expression=query_str,
                     return_fields=["prefix", "key", "vector_distance"],
-                    num_results=limit,  # Use the user-specified limit
+                    num_results=offset + limit,
                 )
+                vector_query.paging(offset, limit)
                 vector_results = self.vector_index.query(vector_query)
 
                 # Get matching store docs

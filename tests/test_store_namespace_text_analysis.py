@@ -39,6 +39,8 @@ from langgraph.store.redis import AsyncRedisStore, RedisStore
 from langgraph.store.redis.base import STORE_SORT_FIELD
 from tests.embed_test_utils import CharacterEmbeddings
 
+NAMESPACE_FIELDS = ("namespace_exact", "namespace_prefixes")
+
 STOPWORDS = ["a", "an", "the", "is", "of", "and", "to", "in"]
 
 
@@ -162,6 +164,11 @@ def _prefix_attribute(info: dict[str, Any]) -> list[str]:
 # --------------------------------------------------------------------------- sync
 
 
+def _stored_values(client: Redis) -> dict[str, Any]:
+    rows = client.json().mget(list(client.scan_iter("store:*")), ".")
+    return {row["prefix"]: row["value"] for row in rows}
+
+
 @pytest.mark.parametrize("label", STOPWORDS)
 def test_get_returns_item_in_stopword_namespace(store: RedisStore, label: str) -> None:
     store.put((label,), "k0", {"i": 0})
@@ -236,18 +243,19 @@ def test_vector_search_in_stopword_namespace(own_redis_url: str) -> None:
         assert [(r.namespace, r.key) for r in results] == [(("the",), "doc1")]
 
 
-def test_setup_migrates_legacy_index_and_keeps_documents(own_redis_url: str) -> None:
+def test_setup_migrates_legacy_index_and_keeps_documents(
+    own_redis_url: str, cleanup_client: Redis
+) -> None:
     _create_legacy_store_index(own_redis_url)
     with RedisStore.from_conn_string(own_redis_url) as s:
         # Writes before the upgrade must preserve peers even when a stopword
         # clause disappears from the legacy index's cleanup query.
         s.put(("users",), "k0", {"owner": "users"})
         s.put(("a",), "k0", {"owner": "a"})
-        assert s.get(("users",), "k0").value == {"owner": "users"}
+        assert _stored_values(cleanup_client)["users"] == {"owner": "users"}
         s.delete(("a",), "k0")
-        assert s.get(("users",), "k0").value == {"owner": "users"}
+        assert _stored_values(cleanup_client)["users"] == {"owner": "users"}
         s.put(("a",), "k0", {"owner": "a"})
-        assert s.get(("a",), "k0") is None
 
         s.setup()
 
@@ -509,17 +517,17 @@ async def test_async_vector_search_in_stopword_namespace(own_redis_url: str) -> 
 
 async def test_async_setup_migrates_legacy_index_and_keeps_documents(
     own_redis_url: str,
+    cleanup_client: Redis,
 ) -> None:
     _create_legacy_store_index(own_redis_url)
     # Not from_conn_string(): that runs setup() on entry.
     async with AsyncRedisStore(own_redis_url) as s:
         await s.aput(("users",), "k0", {"owner": "users"})
         await s.aput(("a",), "k0", {"owner": "a"})
-        assert (await s.aget(("users",), "k0")).value == {"owner": "users"}
+        assert _stored_values(cleanup_client)["users"] == {"owner": "users"}
         await s.adelete(("a",), "k0")
-        assert (await s.aget(("users",), "k0")).value == {"owner": "users"}
+        assert _stored_values(cleanup_client)["users"] == {"owner": "users"}
         await s.aput(("a",), "k0", {"owner": "a"})
-        assert await s.aget(("a",), "k0") is None
 
         await s.setup()
 
@@ -676,18 +684,22 @@ async def test_async_delayed_upgrader_does_not_drop_an_index_another_process_reb
 
 @pytest.fixture(
     params=[
-        (RedisStore, False),
-        (RedisStore, True),
-        (AsyncRedisStore, False),
-        (AsyncRedisStore, True),
+        (RedisStore, None),
+        (RedisStore, "json"),
+        (AsyncRedisStore, None),
+        (AsyncRedisStore, "json"),
     ],
     ids=["sync-plain", "sync-vector", "async-plain", "async-vector"],
 )
-async def cleanup_store(
+async def namespace_store(
     request: pytest.FixtureRequest, own_redis_url: str
 ) -> AsyncIterator[RedisStore | AsyncRedisStore]:
-    store_type, vector = request.param
-    config = {"index": _vector_index_config()} if vector else {}
+    store_type, storage = request.param
+    config = (
+        {"index": {**_vector_index_config(), "vector_storage_type": storage}}
+        if storage
+        else {}
+    )
     # RedisStore's async API delegates to its synchronous batch implementation.
     if store_type is RedisStore:
         with RedisStore.from_conn_string(own_redis_url, **config) as s:
@@ -707,6 +719,13 @@ def _cleanup_keys(
     return {prefix: list(client.scan_iter(prefix + ":*")) for prefix in prefixes}
 
 
+def _read_document(client: Redis, key: str | bytes) -> dict[str, Any]:
+    """Normalize HASH field names while preserving binary vector values."""
+    if client.type(key) == b"hash":
+        return {field.decode(): value for field, value in client.hgetall(key).items()}
+    return client.json().get(key)
+
+
 @pytest.mark.parametrize(
     ("existing", "delete"),
     [
@@ -717,12 +736,12 @@ def _cleanup_keys(
     ],
 )
 async def test_cleanup_preserves_case_distinct_namespaces(
-    cleanup_store: RedisStore | AsyncRedisStore,
+    namespace_store: RedisStore | AsyncRedisStore,
     cleanup_client: Redis,
     existing: bool,
     delete: bool,
 ) -> None:
-    s = cleanup_store
+    s = namespace_store
     expected = {"Alice": {"text": "control"}}
     ops = [PutOp(("Alice",), "shared", expected["Alice"])]
     if existing:
@@ -737,18 +756,18 @@ async def test_cleanup_preserves_case_distinct_namespaces(
 
     keys = _cleanup_keys(cleanup_client, s)
     assert all(len(group) == len(expected) for group in keys.values())
-    # Inspect stored data directly: exact-namespace GET handling is a separate fix.
+    # Inspect stored data directly to verify cleanup independently of reads.
     rows = cleanup_client.json().mget(keys[s.store_prefix], ".")
     assert {row["prefix"]: row["value"] for row in rows} == expected
 
 
 @pytest.mark.parametrize("delete", [False, True], ids=["update", "delete"])
 async def test_cleanup_removes_all_stale_duplicates(
-    cleanup_store: RedisStore | AsyncRedisStore,
+    namespace_store: RedisStore | AsyncRedisStore,
     cleanup_client: Redis,
     delete: bool,
 ) -> None:
-    s = cleanup_store
+    s = namespace_store
     await s.aput(("duplicates",), "shared", {"text": "old"})
     # Twenty-five documents exceed both of the old 10-hit cleanup passes.
     for prefix, keys in _cleanup_keys(cleanup_client, s).items():
@@ -767,3 +786,250 @@ async def test_cleanup_removes_all_stale_duplicates(
         len(keys) == (0 if delete else 1)
         for keys in _cleanup_keys(cleanup_client, s).values()
     )
+
+
+@pytest.mark.parametrize(
+    ("existing", "peer_count"), [(False, 24), (True, 128)], ids=["missing", "present"]
+)
+async def test_get_checks_namespace_after_case_collisions(
+    namespace_store: RedisStore | AsyncRedisStore,
+    existing: bool,
+    peer_count: int,
+) -> None:
+    # More than ten peers precede the requested namespace in the search results.
+    peers = [
+        "".join(
+            char.upper() if bits & (1 << i) else char
+            for i, char in enumerate("caroline")
+        )
+        for bits in range(1, peer_count + 1)
+    ]
+    ops = [PutOp((label,), "shared", {"text": label}) for label in peers]
+    if existing:
+        ops.append(PutOp(("caroline",), "shared", {"text": "target"}))
+    await namespace_store.abatch(ops)
+
+    namespaces = [("caroline",), ("Caroline",), ("CAROLINE",), ("caroline",)]
+    items = await namespace_store.abatch([GetOp(ns, "shared") for ns in namespaces])
+    expected = [{"text": "target"} if existing else None, {"text": "Caroline"}, None]
+    assert [item.value if item else None for item in items] == expected + expected[:1]
+    assert all(
+        item is None or item.namespace == ns for item, ns in zip(items, namespaces)
+    )
+    item = await namespace_store.aget(("caroline",), "shared")
+    assert (item.value if item else None) == expected[0]
+
+
+@pytest.mark.parametrize(
+    ("query", "value_filter"),
+    [(None, None), (None, {"keep": True}), ("hello", None)],
+    ids=["regular", "filtered", "semantic"],
+)
+async def test_search_filters_namespace_before_pagination(
+    namespace_store: RedisStore | AsyncRedisStore,
+    query: str | None,
+    value_filter: dict[str, Any] | None,
+) -> None:
+    s = namespace_store
+    if query and not s.index_config:
+        pytest.skip("Semantic search requires a vector index")
+    ops = [
+        PutOp(("Carol", "docs"), f"peer{i:02d}", {"text": "hello", "keep": True})
+        for i in range(24)
+    ]
+    ops.append(PutOp(("carolExtra", "docs"), "other", {"text": "hello", "keep": True}))
+    ops.extend(
+        PutOp(("carol", "docs"), f"valid{i}", {"text": text, "keep": i != 0})
+        for i, text in enumerate(["hello alpha", "hello beta", "hello gamma"])
+    )
+    await s.abatch(ops)
+
+    options = {"query": query, "filter": value_filter}
+    full = await s.asearch(("carol",), limit=100, **options)
+    expected = {"valid1", "valid2"} if value_filter else {"valid0", "valid1", "valid2"}
+    assert {item.key for item in full} == expected
+    assert all(item.namespace == ("carol", "docs") for item in full)
+    page = await s.asearch(("carol",), offset=1, limit=2, **options)
+    assert [item.key for item in page] == [item.key for item in full][1:3]
+    assert await s.asearch(("CAROL",), **options) == []
+    assert await s.asearch(("carol",), offset=100, limit=2, **options) == []
+    assert await s.asearch(("carol",), limit=0, **options) == []
+
+
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        pytest.param({"prefix": ("carol",)}, id="prefix"),
+        pytest.param({"suffix": ("docs",)}, id="suffix"),
+        pytest.param({"prefix": ("carol",), "suffix": ("docs",)}, id="both"),
+        pytest.param({"prefix": ("carol", "*")}, id="wildcard"),
+        pytest.param(
+            {"prefix": ("*", "*"), "suffix": ("docs",)}, id="leading-wildcards"
+        ),
+        pytest.param({"suffix": ("*", "docs")}, id="suffix-wildcard"),
+    ],
+)
+async def test_list_namespaces_matches_case_before_depth_and_pagination(
+    namespace_store: RedisStore | AsyncRedisStore,
+    conditions: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Force several RedisVL pages, including pages without valid namespaces.
+    monkeypatch.setattr("langgraph.store.redis.STORE_SEARCH_PAGE_SIZE", 2)
+    monkeypatch.setattr("langgraph.store.redis.aio.STORE_SEARCH_PAGE_SIZE", 2)
+    s = namespace_store
+    wanted = [("carol", label, "docs") for label in ("aa", "bb", "cc")]
+    peers = [("Carol", label, "Docs") for label in ("aa", "bb", "cc")]
+    await s.abatch([PutOp(ns, "shared", {"text": "hello"}) for ns in peers + wanted])
+    assert await s.alist_namespaces(**conditions) == wanted
+    assert await s.alist_namespaces(offset=1, limit=1, **conditions) == wanted[1:2]
+    assert await s.alist_namespaces(max_depth=1, **conditions) == [("carol",)]
+
+
+@pytest.mark.parametrize("operation", ["get", "search"])
+async def test_wrong_namespace_read_does_not_refresh_ttl(
+    namespace_store: RedisStore | AsyncRedisStore,
+    cleanup_client: Redis,
+    operation: str,
+) -> None:
+    s = namespace_store
+    s.ttl_config = {"default_ttl": 5}
+    await s.aput(("Carol",), "shared", {"text": "hello"})
+    keys = [key for group in _cleanup_keys(cleanup_client, s).values() for key in group]
+    for key in keys:
+        cleanup_client.pexpire(key, 10_000)
+    if operation == "get":
+        assert await s.aget(("carol",), "shared", refresh_ttl=True) is None
+    else:
+        assert await s.asearch(("carol",), refresh_ttl=True) == []
+    assert all(0 < cleanup_client.pttl(key) <= 10_000 for key in keys)
+
+
+async def test_vector_namespace_filter_does_not_overshoot_server_limit(
+    namespace_store: RedisStore | AsyncRedisStore, cleanup_client: Redis
+) -> None:
+    s = namespace_store
+    if not s.index_config:
+        pytest.skip("Semantic search requires a vector index")
+    await s.abatch(
+        [PutOp(("Carol",), f"peer{i}", {"text": "hello"}) for i in range(24)]
+        + [PutOp(("carol",), "target", {"text": "hello alpha"})]
+    )
+    previous = next(iter(cleanup_client.ft().config_get("MAXSEARCHRESULTS").values()))
+    cleanup_client.ft().config_set("MAXSEARCHRESULTS", 30)
+    try:
+        found = await s.asearch(("carol",), query="hello", limit=1)
+        assert [item.key for item in found] == ["target"]
+        assert await s.asearch(("CAROL",), query="hello", limit=1) == []
+    finally:
+        cleanup_client.ft().config_set("MAXSEARCHRESULTS", previous)
+
+
+@pytest.mark.parametrize("label", ['  A, "quoted" \\ user  ', "Café 🦊"])
+async def test_namespace_fields_preserve_labels_and_wildcard_positions(
+    namespace_store: RedisStore | AsyncRedisStore,
+    label: str,
+) -> None:
+    s = namespace_store
+    target = (label, "one", "leaf")
+    peers = [
+        (label.lower(), "one", "leaf"),
+        (label, "one", "two", "leaf"),
+        (label, "leaf"),
+        (label + "Extra", "one", "leaf"),
+    ]
+    await s.abatch(
+        [
+            PutOp(ns, "shared", {"text": "hello", "owner": list(ns)})
+            for ns in peers + [target]
+        ]
+    )
+    item = await s.aget(target, "shared")
+    assert item.namespace == target
+    assert item.value["owner"] == list(target)
+    assert await s.aget((label,), "shared") is None
+    assert {item.namespace for item in await s.asearch((label,))} == set(
+        peers[1:3] + [target]
+    )
+    assert await s.alist_namespaces(prefix=(label, "*", "leaf")) == [target]
+    assert await s.alist_namespaces(suffix=("one", "*", "leaf")) == [peers[1]]
+    assert await s.alist_namespaces(suffix=("*", "leaf"), prefix=(label,)) == sorted(
+        peers[1:3] + [target]
+    )
+    assert await s.alist_namespaces(suffix=("one", "leaf")) == sorted(
+        [peers[0], peers[3], target]
+    )
+
+
+@pytest.mark.parametrize(
+    "namespace_store",
+    [(RedisStore, "json"), (RedisStore, "hash"), (AsyncRedisStore, "json")],
+    indirect=True,
+    ids=["sync-json", "sync-hash", "async-json"],
+)
+@pytest.mark.parametrize(
+    ("recreate_legacy", "missing_fields"),
+    [
+        (True, NAMESPACE_FIELDS),
+        (True, NAMESPACE_FIELDS[:1]),
+        (True, NAMESPACE_FIELDS[1:]),
+        (False, NAMESPACE_FIELDS),
+    ],
+    ids=["legacy-index", "missing-exact", "missing-prefixes", "missing-index"],
+)
+async def test_setup_backfills_namespace_fields_without_changing_data_or_ttl(
+    namespace_store: RedisStore | AsyncRedisStore,
+    cleanup_client: Redis,
+    recreate_legacy: bool,
+    missing_fields: tuple[str, ...],
+) -> None:
+    s = namespace_store
+    await s.abatch(
+        [
+            PutOp((label, "docs"), "shared", {"text": "hello"})
+            for label in ("Carol", "carol")
+        ]
+    )
+    keys = [key for group in _cleanup_keys(cleanup_client, s).values() for key in group]
+    original = {}
+    for key in keys:
+        if cleanup_client.type(key) == b"hash":
+            cleanup_client.hdel(key, *missing_fields)
+        else:
+            for field in missing_fields:
+                cleanup_client.json().delete(key, f"$.{field}")
+        original[key] = _read_document(cleanup_client, key)
+        for field in NAMESPACE_FIELDS:
+            original[key].pop(field, None)
+        cleanup_client.pexpire(key, 120_000)
+    indexes = [s.store_index] + ([s.vector_index] if s.index_config else [])
+    unrelated = [f"{index.schema.index.prefix}non-document" for index in indexes]
+    for key in unrelated:
+        cleanup_client.set(key, "untouched")
+    for index in indexes:
+        schema = index.schema.to_dict()
+        schema["fields"] = [
+            field for field in schema["fields"] if field["name"] not in missing_fields
+        ]
+        cleanup_client.execute_command("FT.DROPINDEX", index.name)
+        if recreate_legacy:
+            SearchIndex.from_dict(schema, redis_client=cleanup_client).create()
+    for _ in range(2):
+        if isinstance(s, RedisStore):
+            s.setup()
+        else:
+            await s.setup()
+    assert cleanup_client.mget(unrelated) == [b"untouched"] * len(unrelated)
+    for key in keys:
+        data = _read_document(cleanup_client, key)
+        for field in NAMESPACE_FIELDS:
+            assert data.pop(field)
+        assert data == original[key]
+        assert 0 < cleanup_client.pttl(key) <= 120_000
+    assert (await s.aget(("carol", "docs"), "shared")).namespace == ("carol", "docs")
+    assert await s.aget(("CAROL", "docs"), "shared") is None
+    assert await s.alist_namespaces(prefix=("carol",)) == [("carol", "docs")]
+    if s.index_config:
+        assert [
+            item.namespace for item in await s.asearch(("carol",), query="hello")
+        ] == [("carol", "docs")]
