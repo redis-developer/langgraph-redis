@@ -63,6 +63,8 @@ from langgraph.store.redis.base import (
     _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
+    _vector_conflict_error,
+    _vector_field_conflicts,
     logger,
 )
 
@@ -278,6 +280,11 @@ class AsyncRedisStore(
                 blocking_timeout=REINDEX_WAIT_SECONDS,
             ):
                 if await self._index_outdated(index):
+                    conflicts = _vector_field_conflicts(
+                        await index.info(), index.schema
+                    )
+                    if conflicts:
+                        raise _vector_conflict_error(index.name, conflicts)
                     logger.warning(REBUILD_WARNING, index.name)
                     try:
                         await index.delete(drop=False)

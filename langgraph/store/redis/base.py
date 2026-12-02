@@ -41,7 +41,11 @@ from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.aggregation import AggregateRequest
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
-from redisvl.schema import validate_object
+from redisvl.redis.connection import (
+    convert_index_info_to_schema,
+    normalize_index_fields,
+)
+from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
 from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
@@ -182,36 +186,53 @@ def _prefix_field() -> Dict[str, Any]:
 def _index_is_current(info: Dict[str, Any]) -> bool:
     """Whether an existing index (its FT.INFO) was created with STOPWORDS 0 and
     NOSTEM on ``prefix``. Indexes from earlier releases were not, and
-    ``setup()`` rebuilds them."""
-    stopwords = info.get("stopwords_list")
-    if stopwords is None or len(stopwords) > 0:
-        return False
-    for attr in info.get("attributes", []):
-        tokens = _attribute_tokens(attr)
-        if _attribute_name(tokens) == "prefix":
-            return "NOSTEM" in tokens
-    return False
+    ``setup()`` rebuilds them. RedisVL reads the reply in either protocol."""
+    # The converter can modify its input.
+    schema = convert_index_info_to_schema(copy.deepcopy(info))
+    return schema["index"].get("stopwords") == [] and any(
+        field["name"] == "prefix" and field.get("attrs", {}).get("no_stem", False)
+        for field in schema["fields"]
+    )
 
 
-def _attribute_tokens(attr: Any) -> list[str]:
-    """One FT.INFO attribute as a flat list of strings, whichever protocol
-    replied: RESP2 gives ``[key, value, ..., flag, ...]``, RESP3 a map whose
-    ``flags`` value lists the flags."""
-    if isinstance(attr, dict):
-        flat: list[Any] = []
-        for key, value in attr.items():
-            flat.append(key)
-            flat.extend(value if isinstance(value, (list, tuple)) else [value])
-    else:
-        flat = list(attr)
-    return [v.decode() if isinstance(v, bytes) else str(v) for v in flat]
+# The vector attributes a rebuild would change for the vectors already stored.
+_VECTOR_ATTRS = ("dims", "distance_metric", "algorithm", "datatype")
 
 
-def _attribute_name(tokens: list[str]) -> Optional[str]:
-    if "attribute" not in tokens:
-        return None
-    i = tokens.index("attribute")
-    return tokens[i + 1] if i + 1 < len(tokens) else None
+def _vector_field_conflicts(info: Dict[str, Any], configured: IndexSchema) -> list[str]:
+    """How the vector fields of an existing index (its FT.INFO) differ from
+    the ``configured`` schema, as ``"embedding: dims 4 -> 8"`` lines.
+
+    A rebuild recreates the index from the configured schema, so any
+    difference would drop the stored vectors from search."""
+    existing = {
+        field["name"]: field.get("attrs", {})
+        for field in convert_index_info_to_schema(copy.deepcopy(info))["fields"]
+        if field["type"] == "vector"
+    }
+    conflicts = []
+    for name, field in configured.fields.items():
+        if name not in existing or field.type != "vector":
+            continue
+        wanted = field.attrs.model_dump()
+        for attr in _VECTOR_ATTRS:
+            old, new = existing[name].get(attr), wanted.get(attr)
+            if str(old).lower() != str(getattr(new, "value", new)).lower():
+                conflicts.append(
+                    f"{name}: {attr} {old} -> {getattr(new, 'value', new)}"
+                )
+    return conflicts
+
+
+def _vector_conflict_error(index_name: str, conflicts: list[str]) -> ValueError:
+    return ValueError(
+        f"Search index {index_name!r} predates STOPWORDS 0 / NOSTEM on the "
+        "namespace field and needs a one-time rebuild, but its stored vectors "
+        f"do not match the configured index ({'; '.join(conflicts)}). "
+        "Rebuilding would drop those vectors from search, so setup() left the "
+        "index unchanged. Configure the store to match the stored vectors and "
+        "call setup() again."
+    )
 
 
 def _rebuild_lock_name(index_name: str) -> str:
@@ -820,8 +841,8 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     def _index_has_field(info: Dict[str, Any], name: str) -> bool:
         """Whether FT.INFO output lists an attribute called ``name``."""
         return any(
-            _attribute_name(_attribute_tokens(attr)) == name
-            for attr in info.get("attributes", [])
+            field.get("attribute") == name
+            for field in normalize_index_fields(copy.deepcopy(info))
         )
 
     @staticmethod

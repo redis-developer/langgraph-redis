@@ -59,6 +59,8 @@ from langgraph.store.redis.base import (
     _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
+    _vector_conflict_error,
+    _vector_field_conflicts,
 )
 
 from ._redisvl_compat import _tag_escaper
@@ -252,6 +254,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 blocking_timeout=REINDEX_WAIT_SECONDS,
             ):
                 if self._index_outdated(index):
+                    conflicts = _vector_field_conflicts(index.info(), index.schema)
+                    if conflicts:
+                        raise _vector_conflict_error(index.name, conflicts)
                     logger.warning(REBUILD_WARNING, index.name)
                     try:
                         index.delete(drop=False)

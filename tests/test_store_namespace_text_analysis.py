@@ -84,8 +84,8 @@ async def astore(own_redis_url: str) -> AsyncIterator[AsyncRedisStore]:
         yield s
 
 
-def _vector_index_config() -> dict[str, Any]:
-    embeddings = CharacterEmbeddings(dims=4)
+def _vector_index_config(dims: int = 4) -> dict[str, Any]:
+    embeddings = CharacterEmbeddings(dims=dims)
     return {
         "dims": embeddings.dims,
         "embed": embeddings,
@@ -111,6 +111,24 @@ def _create_legacy_store_index(own_redis_url: str) -> None:
         },
         redis_url=own_redis_url,
     ).create(overwrite=True)
+
+
+def _make_vector_index_legacy(own_redis_url: str, schema: dict[str, Any]) -> None:
+    """Recreate the vector index from ``schema`` (a store's own vector schema)
+    as releases before this fix did: default stopwords and stemming on
+    ``prefix``. Stored vectors are kept."""
+    schema = {**schema, "index": dict(schema["index"])}
+    schema["index"].pop("stopwords", None)
+    schema["fields"] = [
+        {**f, "attrs": {k: v for k, v in f.get("attrs", {}).items() if k != "no_stem"}}
+        for f in schema["fields"]
+    ]
+    client = Redis.from_url(own_redis_url)
+    try:
+        client.execute_command("FT.DROPINDEX", schema["index"]["name"])
+    finally:
+        client.close()
+    SearchIndex.from_dict(schema, redis_url=own_redis_url).create()
 
 
 def _drop_store_index_definition(own_redis_url: str) -> None:
@@ -236,6 +254,31 @@ def test_setup_migrates_legacy_index_and_keeps_documents(own_redis_url: str) -> 
     assert info["stopwords_list"] == []
     assert "NOSTEM" in _prefix_attribute(info)
     assert int(info["num_docs"]) == 2
+
+
+def test_setup_refuses_to_rebuild_vector_index_for_different_dims(
+    own_redis_url: str,
+) -> None:
+    """Rebuilding a legacy vector index from a config with other dimensions
+    would drop every stored vector from search, and a later setup() with the
+    right config could not bring them back."""
+    with RedisStore.from_conn_string(own_redis_url, index=_vector_index_config(4)) as s:
+        s.setup()
+        s.put(("docs",), "doc1", {"text": "hello world"})
+        schema = s.vector_index.schema.to_dict()
+    _make_vector_index_legacy(own_redis_url, schema)
+
+    with RedisStore.from_conn_string(own_redis_url, index=_vector_index_config(8)) as s:
+        with pytest.raises(ValueError, match="dims"):
+            s.setup()
+        info = s.vector_index.info()
+        assert info.get("stopwords_list") != []  # left as it was, not dropped
+        assert int(info["num_docs"]) == 1
+
+    with RedisStore.from_conn_string(own_redis_url, index=_vector_index_config(4)) as s:
+        s.setup()
+        results = s.search(("docs",), query="hello")
+        assert [(r.namespace, r.key) for r in results] == [(("docs",), "doc1")]
 
 
 def test_setup_leaves_current_index_in_place(
@@ -482,6 +525,28 @@ async def test_async_setup_migrates_legacy_index_and_keeps_documents(
     assert info["stopwords_list"] == []
     assert "NOSTEM" in _prefix_attribute(info)
     assert int(info["num_docs"]) == 2
+
+
+async def test_async_setup_refuses_to_rebuild_vector_index_for_different_dims(
+    own_redis_url: str,
+) -> None:
+    async with AsyncRedisStore(own_redis_url, index=_vector_index_config(4)) as s:
+        await s.setup()
+        await s.aput(("docs",), "doc1", {"text": "hello world"})
+        schema = s.vector_index.schema.to_dict()
+    _make_vector_index_legacy(own_redis_url, schema)
+
+    async with AsyncRedisStore(own_redis_url, index=_vector_index_config(8)) as s:
+        with pytest.raises(ValueError, match="dims"):
+            await s.setup()
+        info = await s.vector_index.info()
+        assert info.get("stopwords_list") != []
+        assert int(info["num_docs"]) == 1
+
+    async with AsyncRedisStore(own_redis_url, index=_vector_index_config(4)) as s:
+        await s.setup()
+        results = await s.asearch(("docs",), query="hello")
+        assert [(r.namespace, r.key) for r in results] == [(("docs",), "doc1")]
 
 
 async def test_async_setup_leaves_current_index_in_place(
