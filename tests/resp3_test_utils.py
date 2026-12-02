@@ -24,8 +24,8 @@ _requires_redisvl_resp3_search = pytest.mark.skipif(
 #   decode_responses, as str.
 # - no protocol given: RESP2 before redis-py 8; from 8, RESP3 on the wire with
 #   replies parsed into the RESP2 objects.
-# - legacy_responses=False (redis-py 8 only): RESP3 on the wire, with redis-py's
-#   newer reply shapes.
+# - legacy_responses=False (redis-py 8 only): redis-py's newer reply shapes,
+#   over RESP3 by default or over RESP2 with protocol=2.
 RESP3_CLIENTS = [
     pytest.param(
         {"protocol": 3}, id="resp3-bytes", marks=_requires_redisvl_resp3_search
@@ -38,6 +38,9 @@ RESP3_CLIENTS = [
     pytest.param({}, id="client-default"),
 ]
 if redis.VERSION >= (8, 0, 0):
-    RESP3_CLIENTS.append(
-        pytest.param({"legacy_responses": False}, id="unified-responses")
-    )
+    RESP3_CLIENTS += [
+        pytest.param({"legacy_responses": False}, id="unified-responses"),
+        pytest.param(
+            {"protocol": 2, "legacy_responses": False}, id="unified-responses-resp2"
+        ),
+    ]

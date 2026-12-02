@@ -73,9 +73,9 @@ def _value(mapping: dict[Any, Any], key: str, default: Any = None) -> Any:
 def _to_aggregate_result(reply: Any, request: Any = None) -> AggregateResult:
     """An FT.AGGREGATE reply as an ``AggregateResult`` on any protocol.
 
-    On RESP3, redis-py returns the reply Redis sent: a map, or
-    ``[map, cursor_id]`` for an aggregate run WITHCURSOR and for each cursor
-    read. It is converted here, with rows in RESP2's flat ``[name, value, ...]``
+    On a client created with ``protocol=3``, redis-py returns the reply Redis
+    sent: a map, or ``[map, cursor_id]`` for an aggregate run WITHCURSOR and
+    for each cursor read. It is converted here, with rows in RESP2's flat ``[name, value, ...]``
     shape. Anything else, such as the ``AggregateResult`` redis-py builds from
     a RESP2 reply, is returned unchanged. When ``request`` is a ``Cursor``, its
     cid is updated in place and it becomes the result's cursor, as redis-py
