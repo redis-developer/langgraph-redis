@@ -55,6 +55,7 @@ from langgraph.store.redis.base import (
     _indexing_done,
     _is_missing_index,
     _matches_filter,
+    _missing_cursor_error,
     _namespace_to_text,
     _rebuild_lock_name,
     _row_to_item,
@@ -661,7 +662,13 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         request = _filtered_search_request(query_str, offset, limit)
         res = _to_aggregate_result(self.store_index.aggregate(request), request)
         while True:
+            if res.cursor is None:
+                raise _missing_cursor_error(self.store_index.name)
             for row in res.rows:
+                # A document that expires while the query runs comes back as
+                # an empty row
+                if not row:
+                    continue
                 store_key, data = _aggregate_row_to_doc(row)
                 if _matches_filter(data.get("value", {}), filter):
                     matched.append((store_key, data))

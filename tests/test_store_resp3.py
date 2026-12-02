@@ -20,9 +20,12 @@ import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.query import Query
+from redisvl.exceptions import RedisSearchError
 from redisvl.query import CountQuery
 from testcontainers.redis import RedisContainer
 
+import langgraph.store.redis as store_sync
+import langgraph.store.redis.aio as store_async
 import langgraph.store.redis.base as store_base
 from langgraph.store.redis import AsyncRedisStore, RedisStore
 from tests.embed_test_utils import CharacterEmbeddings
@@ -107,6 +110,47 @@ def _open_cursors(resp3_redis_url: str) -> int:
     if not isinstance(stats, dict):
         stats = dict(zip(stats[::2], stats[1::2]))
     return int(stats["global_total"])
+
+
+def _with_expired_row(module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add the empty row Redis returns for a document that expires while a
+    query runs to every aggregate page ``module`` reads. The race itself can't
+    be set up on demand: Redis drops a key that has already expired."""
+    convert = module._to_aggregate_result
+
+    def with_expired_row(reply: Any, request: Any = None) -> Any:
+        result = convert(reply, request)
+        result.rows.insert(0, [])
+        return result
+
+    monkeypatch.setattr(module, "_to_aggregate_result", with_expired_row)
+
+
+def _skip_unless_raw_aggregate_replies(client: Any) -> None:
+    """Only a protocol=3 client sees aggregate replies before redis-py parses
+    them, so only there can a reply arrive without its cursor id."""
+    if client.connection_pool.connection_kwargs.get("protocol") not in (3, "3"):
+        pytest.skip("redis-py parses this client's aggregate replies itself")
+
+
+def _drop_cursor_ids(index: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``index.aggregate`` return a cursored reply as a bare map, without
+    its cursor id."""
+    aggregate = index.aggregate
+
+    def without_cursor_id(*args: Any, **kwargs: Any) -> Any:
+        return aggregate(*args, **kwargs)[0]
+
+    monkeypatch.setattr(index, "aggregate", without_cursor_id)
+
+
+def _adrop_cursor_ids(index: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    aggregate = index.aggregate
+
+    async def without_cursor_id(*args: Any, **kwargs: Any) -> Any:
+        return (await aggregate(*args, **kwargs))[0]
+
+    monkeypatch.setattr(index, "aggregate", without_cursor_id)
 
 
 # --- sync -------------------------------------------------------------------
@@ -223,6 +267,32 @@ def test_resp3_store_index_reads_scored_and_contentless_searches(
     assert doc.json is not None and '"key":"k1"' in doc.json
 
 
+def test_filtered_search_skips_documents_that_expire_mid_query(
+    resp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RedisStore(resp3_client)
+    store.setup()
+    for i in range(3):
+        store.put(("items",), f"k{i}", {"i": i})
+    _with_expired_row(store_sync, monkeypatch)
+
+    results = store.search(("items",), filter={"i": {"$gte": 0}})
+    assert sorted(r.key for r in results) == ["k0", "k1", "k2"]
+
+
+def test_filtered_search_raises_when_a_cursored_reply_has_no_cursor(
+    resp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_unless_raw_aggregate_replies(resp3_client)
+    store = RedisStore(resp3_client)
+    store.setup()
+    store.put(("items",), "k0", {"i": 0})
+    _drop_cursor_ids(store.store_index, monkeypatch)
+
+    with pytest.raises(RedisSearchError, match="no cursor id"):
+        store.search(("items",), filter={"i": 0})
+
+
 def test_resp3_vector_search(resp3_client: Redis) -> None:
     store = RedisStore(resp3_client, index=_vector_index_config())
     store.setup()
@@ -326,6 +396,32 @@ async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
     page = await store.asearch(("items",), filter={"even": False}, offset=1, limit=1)
     assert len(page) == 1 and page[0].value["even"] is False
     assert _open_cursors(resp3_redis_url) == 0
+
+
+async def test_async_filtered_search_skips_documents_that_expire_mid_query(
+    aresp3_client: AsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AsyncRedisStore(redis_client=aresp3_client)
+    await store.setup()
+    for i in range(3):
+        await store.aput(("items",), f"k{i}", {"i": i})
+    _with_expired_row(store_async, monkeypatch)
+
+    results = await store.asearch(("items",), filter={"i": {"$gte": 0}})
+    assert sorted(r.key for r in results) == ["k0", "k1", "k2"]
+
+
+async def test_async_filtered_search_raises_when_a_cursored_reply_has_no_cursor(
+    aresp3_client: AsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_unless_raw_aggregate_replies(aresp3_client)
+    store = AsyncRedisStore(redis_client=aresp3_client)
+    await store.setup()
+    await store.aput(("items",), "k0", {"i": 0})
+    _adrop_cursor_ids(store.store_index, monkeypatch)
+
+    with pytest.raises(RedisSearchError, match="no cursor id"):
+        await store.asearch(("items",), filter={"i": 0})
 
 
 async def test_async_resp3_vector_search(aresp3_client: AsyncRedis) -> None:
