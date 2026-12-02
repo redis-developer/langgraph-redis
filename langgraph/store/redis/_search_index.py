@@ -1,16 +1,21 @@
 """Search indices that give FT.SEARCH and FT.AGGREGATE replies one shape.
 
-On a RESP2 connection redis-py parses FT.SEARCH into a ``Result`` and
-FT.AGGREGATE into an ``AggregateResult``. On a RESP3 connection
-(``protocol=3``) it returns the map Redis sent instead: FT.SEARCH as
-``{"total_results": n, "results": [{"id": ..., "extra_attributes": {...}}]}``,
-FT.AGGREGATE as the same map, and a cursor read as ``[map, cursor_id]``. Keys
-and values are ``bytes`` unless the client decodes responses.
+redis-py parses FT.SEARCH into a ``Result`` and FT.AGGREGATE into an
+``AggregateResult`` on RESP2. On RESP3 it returns the map Redis sent instead,
+in redis-py below 8 and in redis-py 8 when the client sets ``protocol=3``: an
+FT.SEARCH reply is ``{"total_results": n, "results": [{"id": ..., "extra_attributes":
+{...}}]}``, an FT.AGGREGATE reply is the same map, and an aggregate run
+WITHCURSOR, like each cursor read, is ``[map, cursor_id]``. Keys and values may
+be ``bytes`` or ``str``.
 
 The store, and redisvl's ``query()`` and ``paginate()`` (which go through
 ``search()``), read ``.docs``, ``.rows`` and ``.cursor``. These subclasses
-rebuild the RESP2 objects from a RESP3 reply, so every caller sees one shape
-whichever protocol the client speaks.
+rebuild the RESP2 objects from a RESP3 reply and pass any other reply through
+unchanged, so every caller sees one shape whichever protocol the client speaks.
+
+redisvl 0.28 does this only in ``batch_search()``; ``_search_result`` follows
+its fallback in ``_parse_batch_search_result``. This module can go once
+redisvl's ``search()`` and ``aggregate()`` do the same.
 """
 
 from __future__ import annotations
@@ -42,8 +47,9 @@ def _query_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Query:
     return query if isinstance(query, Query) else Query(query)
 
 
-def search_result(reply: Any, query: Query) -> Result:
-    """``reply`` as a redis-py ``Result``. A RESP2 reply already is one."""
+def _search_result(reply: Any, query: Query) -> Result:
+    """``reply`` as a redis-py ``Result``. Any reply that is not a RESP3 map
+    already is one, and is returned unchanged."""
     if not isinstance(reply, Mapping):
         return reply
     flat: list[Any] = [_get(reply, "total_results", 0)]
@@ -64,12 +70,12 @@ def search_result(reply: Any, query: Query) -> Result:
     )
 
 
-def aggregate_result(
+def _aggregate_result(
     reply: Any, query: Union[AggregateRequest, Cursor]
 ) -> AggregateResult:
-    """``reply`` as a redis-py ``AggregateResult``. A RESP2 reply already is
-    one. Rows keep RESP2's flat ``[name, value, ...]`` shape, and a cursor read
-    gets its cursor as redis-py would set it."""
+    """``reply`` as a redis-py ``AggregateResult``, returned unchanged if it
+    already is one. Rows keep RESP2's flat ``[name, value, ...]`` shape, and a
+    cursored reply gets its cursor as redis-py would set it."""
     if isinstance(reply, AggregateResult):
         return reply
     cursor: Optional[Cursor] = None
@@ -89,11 +95,11 @@ class StoreSearchIndex(SearchIndex):
     result objects on a RESP3 client too."""
 
     def search(self, *args: Any, **kwargs: Any) -> Result:
-        return search_result(super().search(*args, **kwargs), _query_of(args, kwargs))
+        return _search_result(super().search(*args, **kwargs), _query_of(args, kwargs))
 
     def aggregate(self, *args: Any, **kwargs: Any) -> AggregateResult:
         query = args[0] if args else kwargs["query"]
-        return aggregate_result(super().aggregate(*args, **kwargs), query)
+        return _aggregate_result(super().aggregate(*args, **kwargs), query)
 
 
 class AsyncStoreSearchIndex(AsyncSearchIndex):
@@ -101,8 +107,8 @@ class AsyncStoreSearchIndex(AsyncSearchIndex):
 
     async def search(self, *args: Any, **kwargs: Any) -> Result:
         reply = await super().search(*args, **kwargs)
-        return search_result(reply, _query_of(args, kwargs))
+        return _search_result(reply, _query_of(args, kwargs))
 
     async def aggregate(self, *args: Any, **kwargs: Any) -> AggregateResult:
         query = args[0] if args else kwargs["query"]
-        return aggregate_result(await super().aggregate(*args, **kwargs), query)
+        return _aggregate_result(await super().aggregate(*args, **kwargs), query)

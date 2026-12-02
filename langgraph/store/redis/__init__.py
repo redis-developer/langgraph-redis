@@ -64,6 +64,7 @@ from langgraph.store.redis.base import (
 )
 
 from ._redisvl_compat import _tag_escaper
+from ._search_index import _aggregate_result
 from .token_unescaper import TokenUnescaper
 
 _token_unescaper = TokenUnescaper()
@@ -204,8 +205,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
         attempted: set[str] = set()
         while True:
-            # Through the store index, which parses RESP2 and RESP3 replies alike
-            rows = self.store_index.aggregate(self._missing_sort_field_request()).rows
+            # The raw handle keeps redis-py's errors; the reply is parsed for RESP3 too
+            request = self._missing_sort_field_request()
+            rows = _aggregate_result(search.aggregate(request), request).rows
             backfill = [
                 (key, doc_id)
                 for key, doc_id in self._sort_field_backfill(rows)

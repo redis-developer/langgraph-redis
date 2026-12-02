@@ -18,6 +18,8 @@ from typing import Any, AsyncIterator, Iterator
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
+from redis.commands.search.query import Query
+from redisvl.query import CountQuery
 from testcontainers.redis import RedisContainer
 
 import langgraph.store.redis.base as store_base
@@ -98,6 +100,16 @@ def _strip_sort_field(resp3_redis_url: str) -> None:
         client.close()
 
 
+def _open_cursors(resp3_redis_url: str) -> int:
+    """Cursors still open on the store index, from FT.INFO's cursor_stats."""
+    client = Redis.from_url(resp3_redis_url, decode_responses=True)
+    try:
+        stats = client.ft("store").info()["cursor_stats"]
+    finally:
+        client.close()
+    return int(dict(zip(stats[::2], stats[1::2]))["global_total"])
+
+
 # --- sync -------------------------------------------------------------------
 
 
@@ -170,20 +182,46 @@ def test_resp3_setup_backfills_documents_missing_the_sort_field(
 
 
 def test_resp3_filtered_search_reads_past_the_first_cursor_page(
-    resp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+    resp3_client: Redis, resp3_redis_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # One document per cursor read, so the filter has to follow the cursor
+    # Each cursor read returns offset + limit documents, here 3 of the 6, so
+    # finding all three even items takes more than one read.
     monkeypatch.setattr(store_base, "FILTER_READ_SIZE", 1)
     store = RedisStore(resp3_client)
     store.setup()
     for i in range(6):
         store.put(("items",), f"k{i}", {"even": i % 2 == 0, "i": i})
 
-    results = store.search(("items",), filter={"even": True}, limit=10)
+    results = store.search(("items",), filter={"even": True}, limit=3)
     assert sorted(r.value["i"] for r in results) == [0, 2, 4]
 
+    # Stopping early, with documents left to read, closes the cursor
     page = store.search(("items",), filter={"even": False}, offset=1, limit=1)
     assert len(page) == 1 and page[0].value["even"] is False
+    assert _open_cursors(resp3_redis_url) == 0
+
+
+def test_resp3_store_index_reads_scored_and_contentless_searches(
+    resp3_client: Redis,
+) -> None:
+    """The store's own queries never ask for scores or skip content, but
+    store_index is public and redisvl's CountQuery and TextQuery do."""
+    store = RedisStore(resp3_client)
+    store.setup()
+    store.put(("a",), "k1", {"x": 1})
+    store.put(("b",), "k2", {"x": 2})
+
+    assert store.store_index.query(CountQuery("*")) == 2
+
+    contentless = store.store_index.search(Query("*").no_content())
+    assert contentless.total == 2
+    assert all(doc.id.startswith("store:") for doc in contentless.docs)
+
+    scored = store.store_index.search(Query("@prefix:a").with_scores())
+    assert scored.total == 1
+    [doc] = scored.docs
+    assert doc.score is not None and doc.score > 0
+    assert doc.json is not None and '"key":"k1"' in doc.json
 
 
 def test_resp3_vector_search(resp3_client: Redis) -> None:
@@ -275,7 +313,7 @@ async def test_async_resp3_setup_backfills_documents_missing_the_sort_field(
 
 
 async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
-    aresp3_client: AsyncRedis, monkeypatch: pytest.MonkeyPatch
+    aresp3_client: AsyncRedis, resp3_redis_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store_base, "FILTER_READ_SIZE", 1)
     store = AsyncRedisStore(redis_client=aresp3_client)
@@ -283,11 +321,12 @@ async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
     for i in range(6):
         await store.aput(("items",), f"k{i}", {"even": i % 2 == 0, "i": i})
 
-    results = await store.asearch(("items",), filter={"even": True}, limit=10)
+    results = await store.asearch(("items",), filter={"even": True}, limit=3)
     assert sorted(r.value["i"] for r in results) == [0, 2, 4]
 
     page = await store.asearch(("items",), filter={"even": False}, offset=1, limit=1)
     assert len(page) == 1 and page[0].value["even"] is False
+    assert _open_cursors(resp3_redis_url) == 0
 
 
 async def test_async_resp3_vector_search(aresp3_client: AsyncRedis) -> None:

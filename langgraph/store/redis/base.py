@@ -51,7 +51,7 @@ from redisvl.utils.token_escaper import TokenEscaper
 from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
 
 from ._redisvl_compat import _tag_escaper
-from .search_index import StoreSearchIndex
+from ._search_index import StoreSearchIndex
 from .token_unescaper import TokenUnescaper
 from .types import IndexType, RedisClientType
 
