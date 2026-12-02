@@ -24,6 +24,7 @@ from langgraph.store.base import (
 )
 from redis import Redis
 from redis.cluster import RedisCluster as SyncRedisCluster
+from redis.commands.search.aggregation import Cursor
 from redis.commands.search.query import Query
 from redis.exceptions import RedisError, ResponseError
 from redisvl.exceptions import RedisSearchError
@@ -60,6 +61,7 @@ from langgraph.store.redis.base import (
     _matches_namespace_conditions,
     _matching_prefix_docs,
     _namespace_backfill_pattern,
+    _namespace_cursor_page,
     _namespace_to_text,
     _namespace_values,
     _rebuild_lock_name,
@@ -395,10 +397,13 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
             self.cluster_mode = False
             logger.info("Redis standalone client detected for RedisStore.")
 
-    def _search_all(self, query: FilterQuery) -> Iterator[dict[str, Any]]:
+    def _search_all(
+        self, query: FilterQuery, *, use_cursor: bool = False
+    ) -> Iterator[dict[str, Any]]:
         """Yield every document in the store index that matches ``query``.
 
-        Pages through the matches with paginate(), sorted on the unique
+        Locally filtered listings use an aggregate cursor to reach candidates
+        beyond MAXSEARCHRESULTS. Other listings use paginate(), sorted on the unique
         STORE_SORT_FIELD so pages do not repeat or skip documents. A document
         written or deleted between two pages can still shift the pages after it.
         Raises StoreSetupRequiredError on an index setup() has not given the field,
@@ -412,6 +417,27 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
             if self._still_indexing(info):
                 raise self._index_not_ready_error()
             self._has_sort_field = True
+        if use_cursor:
+            request = _filtered_search_request(
+                str(query.filter), 0, STORE_SEARCH_PAGE_SIZE, load_fields=("@prefix",)
+            ).dialect(2)
+            cursor_id = 0
+            try:
+                result = self.store_index.aggregate(request)
+                while True:
+                    rows, cursor_id = _namespace_cursor_page(result)
+                    yield from rows
+                    if not cursor_id:
+                        return
+                    result = self.store_index.aggregate(Cursor(cursor_id))
+            finally:
+                if cursor_id:
+                    try:
+                        self._redis.execute_command(
+                            "FT.CURSOR", "DEL", self.store_index.name, cursor_id
+                        )
+                    except RedisError:
+                        pass  # Preserve the original error; Redis also expires idle cursors.
         query.sort_by(STORE_SORT_FIELD)
         for page in self.store_index.paginate(query, page_size=STORE_SEARCH_PAGE_SIZE):
             yield from page
@@ -422,7 +448,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         results: list[Result],
     ) -> None:
         """Execute list namespaces operations in batch."""
-        for (idx, op), (base_query, _) in zip(
+        for (idx, op), (base_query, use_cursor) in zip(
             list_ops, self._get_batch_list_namespaces_queries(list_ops)
         ):
 
@@ -431,8 +457,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
             # Extract unique namespaces
             namespaces = set()
-            for doc in self._search_all(query):
-                if "prefix" in doc:
+            for doc in self._search_all(query, use_cursor=use_cursor):
+                if doc.get("prefix") is not None:
                     ns = _decode_ns(doc["prefix"])
                     if not _matches_namespace_conditions(ns, op.match_conditions):
                         continue

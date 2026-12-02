@@ -48,6 +48,7 @@ from redisvl.redis.connection import (
     convert_index_info_to_schema,
     normalize_index_fields,
 )
+from redisvl.redis.utils import convert_bytes, make_dict
 from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
@@ -166,7 +167,11 @@ FILTER_READ_SIZE = 100
 
 
 def _filtered_search_request(
-    query_str: str, offset: int, limit: int
+    query_str: str,
+    offset: int,
+    limit: int,
+    *,
+    load_fields: Sequence[str] = ("@__key", "$"),
 ) -> AggregateRequest:
     """Build the cursor request that reads every document matching query_str.
 
@@ -176,9 +181,20 @@ def _filtered_search_request(
     """
     return (
         AggregateRequest(query_str)
-        .load("@__key", "$")
+        .load(*load_fields)
         .cursor(count=max(offset + limit, FILTER_READ_SIZE))
     )
+
+
+def _namespace_cursor_page(result: Any) -> tuple[list[dict[str, Any]], int]:
+    """Normalize namespace cursor replies from RESP2 and RESP3."""
+    if isinstance(result, (list, tuple)):
+        reply, cursor_id = convert_bytes(result)
+        rows = [row["extra_attributes"] for row in reply["results"]]
+    else:
+        cursor_id = result.cursor.cid if result.cursor else 0
+        rows = [make_dict(convert_bytes(row)) for row in result.rows]
+    return rows, int(cursor_id)
 
 
 def _aggregate_row_to_doc(row: list[Any]) -> tuple[str, dict[str, Any]]:
@@ -1132,7 +1148,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     def _get_batch_list_namespaces_queries(
         self,
         list_ops: Sequence[tuple[int, ListNamespacesOp]],
-    ) -> list[tuple[str, list]]:
+    ) -> list[tuple[str, bool]]:
         """Convert list namespaces operations into Redis queries."""
         queries = []
         for _, op in list_ops:
@@ -1147,8 +1163,11 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
                         conditions.append(str(_namespace_filter(literal)))
 
             query = " ".join(conditions) if conditions else "*"
-            params = [op.limit, op.offset] if op.limit or op.offset else []
-            queries.append((query, params))
+            use_cursor = any(
+                condition.match_type == "suffix" or "*" in condition.path
+                for condition in op.match_conditions or ()
+            )
+            queries.append((query, use_cursor))
 
         return queries
 
