@@ -25,23 +25,13 @@ from tests.embed_test_utils import CharacterEmbeddings
 _INDEX = {"dims": 4, "embed": CharacterEmbeddings(dims=4), "fields": ["text"]}
 
 
-# The stores use their own subclasses of these, so the kind is checked, not the
-# exact type.
-def _is_async_index(index: object) -> bool:
-    return isinstance(index, AsyncSearchIndex) and not isinstance(index, SearchIndex)
-
-
-def _is_sync_index(index: object) -> bool:
-    return isinstance(index, SearchIndex) and not isinstance(index, AsyncSearchIndex)
-
-
 @pytest.mark.asyncio
 async def test_async_store_builds_async_indexes_only(redis_url: str) -> None:
     store = AsyncRedisStore(
         redis_url, index=_INDEX, store_prefix="kind_a", vector_prefix="kind_av"
     )
-    assert _is_async_index(store.store_index)
-    assert _is_async_index(store.vector_index)
+    assert type(store.store_index) is AsyncSearchIndex
+    assert type(store.vector_index) is AsyncSearchIndex
     # The schemas the indexes were built from carry THIS instance's prefixes,
     # not the module-level defaults.
     assert store.store_index.name == "kind_a"
@@ -53,7 +43,7 @@ async def test_async_store_builds_async_indexes_only(redis_url: str) -> None:
 @pytest.mark.asyncio
 async def test_async_store_without_index_has_no_vector_index(redis_url: str) -> None:
     store = AsyncRedisStore(redis_url, store_prefix="kind_b")
-    assert _is_async_index(store.store_index)
+    assert type(store.store_index) is AsyncSearchIndex
     assert store.vector_schema is None
     assert not hasattr(store, "vector_index")
 
@@ -62,8 +52,8 @@ def test_sync_store_builds_sync_indexes(redis_url: str) -> None:
     store = RedisStore(
         redis_url, index=_INDEX, store_prefix="kind_c", vector_prefix="kind_cv"
     )
-    assert _is_sync_index(store.store_index)
-    assert _is_sync_index(store.vector_index)
+    assert type(store.store_index) is SearchIndex
+    assert type(store.vector_index) is SearchIndex
     assert store.vector_index.name == "kind_cv"
 
 

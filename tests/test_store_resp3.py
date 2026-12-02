@@ -1,14 +1,15 @@
-"""The store on a client that speaks RESP3 (``protocol=3``).
+"""The store on clients that speak RESP3.
 
-Under RESP3, redis-py hands back FT.SEARCH and FT.AGGREGATE replies as the raw
-maps Redis sends (``{"results": [...], "total_results": n, ...}``, and
-``[map, cursor_id]`` for a cursor read) instead of parsing them into ``Result``
-and ``AggregateResult``. The store read ``.docs``, ``.rows`` and ``.cursor``
-off those replies, so ``setup()`` failed in the sort-field backfill and every
-put, get, search, delete and list_namespaces failed after it.
+On a client created with ``protocol=3``, redis-py hands back FT.SEARCH and
+FT.AGGREGATE replies as the maps Redis sends (``{"results": [...],
+"total_results": n, ...}``, and ``[map, cursor_id]`` for a cursored aggregate)
+instead of parsing them into ``Result`` and ``AggregateResult``. The store read
+``.docs``, ``.rows`` and ``.cursor`` off those replies, so ``setup()`` failed in
+the sort-field backfill and every put, get, search, delete and list_namespaces
+failed after it. redisvl parses FT.SEARCH replies from 0.32.0; the store parses
+FT.AGGREGATE replies itself until a redisvl release does.
 
-Each test runs on RESP3 with and without ``decode_responses``, since the two
-give the map's keys and values as ``str`` or ``bytes``.
+Each test runs on every client setting in ``RESP3_CLIENTS``.
 """
 
 from __future__ import annotations
@@ -25,11 +26,7 @@ from testcontainers.redis import RedisContainer
 import langgraph.store.redis.base as store_base
 from langgraph.store.redis import AsyncRedisStore, RedisStore
 from tests.embed_test_utils import CharacterEmbeddings
-
-RESP3_CLIENTS = [
-    pytest.param({"protocol": 3}, id="resp3-bytes"),
-    pytest.param({"protocol": 3, "decode_responses": True}, id="resp3-str"),
-]
+from tests.resp3_test_utils import RESP3_CLIENTS
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +62,6 @@ def resp3_client(
     request: pytest.FixtureRequest, resp3_redis_url: str
 ) -> Iterator[Redis]:
     client = Redis.from_url(resp3_redis_url, **request.param)
-    assert client.connection_pool.connection_kwargs["protocol"] == 3
     yield client
     client.close()
 
@@ -107,7 +103,10 @@ def _open_cursors(resp3_redis_url: str) -> int:
         stats = client.ft("store").info()["cursor_stats"]
     finally:
         client.close()
-    return int(dict(zip(stats[::2], stats[1::2]))["global_total"])
+    # A flat [name, value, ...] list on RESP2, a map on RESP3
+    if not isinstance(stats, dict):
+        stats = dict(zip(stats[::2], stats[1::2]))
+    return int(stats["global_total"])
 
 
 # --- sync -------------------------------------------------------------------

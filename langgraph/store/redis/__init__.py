@@ -63,8 +63,7 @@ from langgraph.store.redis.base import (
     _vector_field_conflicts,
 )
 
-from ._redisvl_compat import _tag_escaper
-from ._search_index import _aggregate_result
+from ._redisvl_compat import _tag_escaper, _to_aggregate_result
 from .token_unescaper import TokenUnescaper
 
 _token_unescaper = TokenUnescaper()
@@ -205,9 +204,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
         attempted: set[str] = set()
         while True:
-            # The raw handle keeps redis-py's errors; the reply is parsed for RESP3 too
             request = self._missing_sort_field_request()
-            rows = _aggregate_result(search.aggregate(request), request).rows
+            rows = _to_aggregate_result(search.aggregate(request), request).rows
             backfill = [
                 (key, doc_id)
                 for key, doc_id in self._sort_field_backfill(rows)
@@ -660,9 +658,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         with a cursor, which reaches all of them, also beyond the server's FT.SEARCH limit.
         """
         matched: list[tuple[str, dict[str, Any]]] = []
-        res = self.store_index.aggregate(
-            _filtered_search_request(query_str, offset, limit)
-        )
+        request = _filtered_search_request(query_str, offset, limit)
+        res = _to_aggregate_result(self.store_index.aggregate(request), request)
         while True:
             for row in res.rows:
                 store_key, data = _aggregate_row_to_doc(row)
@@ -679,7 +676,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 except RedisError:
                     pass  # The cursor expires on its own after its idle timeout
                 break
-            res = self.store_index.aggregate(res.cursor)
+            cursor = res.cursor
+            res = _to_aggregate_result(self.store_index.aggregate(cursor), cursor)
         return matched[offset : offset + limit]
 
     def _batch_search_ops(
