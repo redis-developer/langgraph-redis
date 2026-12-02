@@ -27,6 +27,17 @@ def redis_container():
     yield DummyCompose()
 
 
+@pytest.fixture
+def redis_url():
+    """These tests use mock clients, so no Redis server is needed."""
+    return "redis://localhost:6379"
+
+
+@pytest.fixture(autouse=True)
+def clear_redis():
+    """Override the conftest flush: there is no Redis server to clear."""
+
+
 # Basic Mock for non-cluster async client
 class AsyncMockRedis(AsyncRedis):
     def __init__(self, *args, **kwargs):
@@ -213,6 +224,8 @@ async def test_async_cluster_mode_behavior_differs(
     mock_index_cluster.create = AsyncMock(return_value=None)  # For setup
     mock_index_cluster.exists = AsyncMock(return_value=False)  # setup() creates it
     mock_index_cluster.info = AsyncMock(return_value={"indexing": 0})
+    # Puts are checked against the store schema before anything is written.
+    mock_index_cluster.schema = async_cluster_store.store_index.schema
     async_cluster_store.store_index = mock_index_cluster
     async_cluster_store.vector_index = mock_index_cluster
     # Adding the sort field needs a real search index (see
@@ -242,6 +255,7 @@ async def test_async_cluster_mode_behavior_differs(
     mock_index_non_cluster.create = AsyncMock(return_value=None)
     mock_index_non_cluster.exists = AsyncMock(return_value=False)  # setup() creates it
     mock_index_non_cluster.info = AsyncMock(return_value={"indexing": 0})
+    mock_index_non_cluster.schema = async_non_cluster_store.store_index.schema
     async_non_cluster_store.store_index = mock_index_non_cluster
     async_non_cluster_store.vector_index = mock_index_non_cluster
     # Adding the sort field needs a real search index (see
