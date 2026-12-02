@@ -41,7 +41,11 @@ from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.aggregation import AggregateRequest
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
-from redisvl.schema import validate_object
+from redisvl.redis.connection import (
+    convert_index_info_to_schema,
+    normalize_index_fields,
+)
+from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
 from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
@@ -169,6 +173,117 @@ def _apply_filter_operator(actual: Any, operator: str, operand: Any) -> bool:
     raise ValueError(f"Unsupported operator: {operator}")
 
 
+# The namespace is indexed as TEXT so prefix/suffix queries work, but it is an
+# identifier, not prose: with the index defaults RediSearch drops stopwords
+# ("a", "the", "of", ...) and stems terms, so ("a",) is never indexed under its
+# namespace, ``@prefix:(a) @key:{k}`` collapses to ``@key:{k}`` (matching every
+# namespace), and ("running",) matches ("runs",). Every index carrying this
+# field is therefore created with STOPWORDS 0 and NOSTEM on it.
+def _prefix_field() -> Dict[str, Any]:
+    return {"name": "prefix", "type": "text", "attrs": {"no_stem": True}}
+
+
+def _index_is_current(info: Dict[str, Any]) -> bool:
+    """Whether an existing index (its FT.INFO) was created with STOPWORDS 0 and
+    NOSTEM on ``prefix``. Indexes from earlier releases were not, and
+    ``setup()`` rebuilds them. RedisVL reads the reply in either protocol."""
+    # The converter can modify its input.
+    schema = convert_index_info_to_schema(copy.deepcopy(info))
+    return schema["index"].get("stopwords") == [] and any(
+        field["name"] == "prefix" and field.get("attrs", {}).get("no_stem", False)
+        for field in schema["fields"]
+    )
+
+
+# The vector attributes a rebuild would change for the vectors already stored.
+_VECTOR_ATTRS = ("dims", "distance_metric", "algorithm", "datatype")
+
+
+def _vector_field_conflicts(info: Dict[str, Any], configured: IndexSchema) -> list[str]:
+    """How the vector fields of an existing index (its FT.INFO) differ from
+    the ``configured`` schema, as ``"embedding: dims 4 -> 8"`` lines.
+
+    A rebuild recreates the index from the configured schema, so any
+    difference would drop the stored vectors from search."""
+    existing = {
+        field["name"]: field.get("attrs", {})
+        for field in convert_index_info_to_schema(copy.deepcopy(info))["fields"]
+        if field["type"] == "vector"
+    }
+    conflicts = []
+    for name, field in configured.fields.items():
+        if name not in existing or field.type != "vector":
+            continue
+        wanted = field.attrs.model_dump()
+        for attr in _VECTOR_ATTRS:
+            old, new = existing[name].get(attr), wanted.get(attr)
+            if str(old).lower() != str(getattr(new, "value", new)).lower():
+                conflicts.append(
+                    f"{name}: {attr} {old} -> {getattr(new, 'value', new)}"
+                )
+    return conflicts
+
+
+def _vector_conflict_error(index_name: str, conflicts: list[str]) -> ValueError:
+    return ValueError(
+        f"Search index {index_name!r} predates STOPWORDS 0 / NOSTEM on the "
+        "namespace field and needs a one-time rebuild, but its stored vectors "
+        f"do not match the configured index ({'; '.join(conflicts)}). "
+        "Rebuilding would drop those vectors from search, so setup() left the "
+        "index unchanged. Configure the store to match the stored vectors and "
+        "call setup() again."
+    )
+
+
+def _rebuild_lock_name(index_name: str) -> str:
+    """The Redis lock setup() holds while it decides on and runs a rebuild, so
+    a process that read the old index cannot drop one another process has
+    just rebuilt."""
+    return f"langgraph:store_index_rebuild_lock:{index_name}"
+
+
+# How RediSearch words "this index does not exist" across versions.
+_MISSING_INDEX_FRAGMENTS = (
+    "unknown index name",
+    "no such index",
+    "search_index_not_found",
+    "index not found",
+)
+
+
+def _is_missing_index(exc: Exception) -> bool:
+    """Whether a redisvl ``RedisSearchError`` means the index does not exist.
+
+    redisvl wraps every failure, connection errors included, in
+    ``RedisSearchError``; only this one is a race with another process's
+    rebuild. The wrapped Redis error is read, since the wrapper's own message
+    includes the index name."""
+    cause = exc.__cause__ if exc.__cause__ is not None else exc
+    message = str(cause).lower()
+    return any(fragment in message for fragment in _MISSING_INDEX_FRAGMENTS)
+
+
+def _indexing_done(info: Dict[str, Any]) -> bool:
+    return int(info.get("indexing", 0) or 0) == 0
+
+
+# Logged when setup() rebuilds an index from an earlier release.
+REBUILD_WARNING = (
+    "Rebuilding search index %r: it predates STOPWORDS 0 / NOSTEM on the "
+    "namespace field. Stored items are kept and re-indexed in the background. "
+    "Until that finishes, put() and delete() from other processes can miss "
+    "existing items (leaving duplicates or undeleted items), so pause other "
+    "writers to this store during the upgrade."
+)
+
+# How long setup() waits for Redis to re-index existing documents after it
+# rebuilds an outdated index, before carrying on with a warning.
+REINDEX_WAIT_SECONDS = 60.0
+
+# How long a rebuild may hold the rebuild lock (it covers only the drop and
+# create, not the re-index wait) before Redis frees it for another process.
+REBUILD_LOCK_SECONDS = 30.0
+
 # Schemas for Redis Search indices
 SCHEMAS = [
     {
@@ -176,9 +291,10 @@ SCHEMAS = [
             "name": "store",
             "prefix": STORE_PREFIX + REDIS_KEY_SEPARATOR,
             "storage_type": "json",
+            "stopwords": [],
         },
         "fields": [
-            {"name": "prefix", "type": "text"},
+            _prefix_field(),
             {"name": "key", "type": "tag"},
             {"name": "created_at", "type": "numeric"},
             {"name": "updated_at", "type": "numeric"},
@@ -192,9 +308,10 @@ SCHEMAS = [
             "name": "store_vectors",
             "prefix": STORE_VECTOR_PREFIX + REDIS_KEY_SEPARATOR,
             "storage_type": "json",
+            "stopwords": [],
         },
         "fields": [
-            {"name": "prefix", "type": "text"},
+            _prefix_field(),
             {"name": "key", "type": "tag"},
             {"name": "field_name", "type": "tag"},
             {"name": "embedding", "type": "vector"},
@@ -501,9 +618,10 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
                 "name": self.store_prefix,
                 "prefix": self.store_prefix + REDIS_KEY_SEPARATOR,
                 "storage_type": "json",
+                "stopwords": [],
             },
             "fields": [
-                {"name": "prefix", "type": "text"},
+                _prefix_field(),
                 {"name": "key", "type": "tag"},
                 {"name": "created_at", "type": "numeric"},
                 {"name": "updated_at", "type": "numeric"},
@@ -533,9 +651,10 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
                 "name": self.vector_prefix,
                 "prefix": self.vector_prefix + REDIS_KEY_SEPARATOR,
                 "storage_type": vector_storage_type,
+                "stopwords": [],
             },
             "fields": [
-                {"name": "prefix", "type": "text"},
+                _prefix_field(),
                 {"name": "key", "type": "tag"},
                 {"name": "field_name", "type": "tag"},
                 {"name": "embedding", "type": "vector"},
@@ -721,13 +840,10 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     @staticmethod
     def _index_has_field(info: Dict[str, Any], name: str) -> bool:
         """Whether FT.INFO output lists an attribute called ``name``."""
-        for attr in info.get("attributes", []):
-            values = [v.decode() if isinstance(v, bytes) else v for v in attr]
-            if "attribute" in values:
-                i = values.index("attribute")
-                if i + 1 < len(values) and values[i + 1] == name:
-                    return True
-        return False
+        return any(
+            field.get("attribute") == name
+            for field in normalize_index_fields(copy.deepcopy(info))
+        )
 
     @staticmethod
     def _still_indexing(info: Dict[str, Any]) -> bool:
