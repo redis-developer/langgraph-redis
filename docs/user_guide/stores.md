@@ -55,8 +55,9 @@ stored items, vectors, and TTLs.
 Pause writers during this one-time migration and upgrade all writer processes
 before resuming: older versions do not populate the new namespace fields.
 
-Namespace listings apply suffix and wildcard conditions after retrieving
-candidates. These listings may read more documents than a literal prefix query.
+Suffix and wildcard namespace listings use aggregation cursors to retrieve all
+candidates before filtering and pagination. These listings may read more
+documents than a literal prefix query.
 
 ## Store Operations
 

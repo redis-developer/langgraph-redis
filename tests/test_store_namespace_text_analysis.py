@@ -22,7 +22,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, AsyncIterator, Iterator
+from typing import Any, AsyncIterator, Callable, Iterator
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -682,6 +682,25 @@ async def test_async_delayed_upgrader_does_not_drop_an_index_another_process_reb
         assert (await other.aget(("users",), "k0")).value == {"i": 0}
 
 
+@pytest.fixture
+def redis_protocol() -> int:
+    return 2
+
+
+@pytest.fixture
+def search_result_limit(cleanup_client: Redis) -> Iterator[Callable[[int], None]]:
+    search = cleanup_client.ft()
+    previous = next(iter(search.config_get("MAXSEARCHRESULTS").values()))
+
+    def set_limit(limit: int) -> None:
+        search.config_set("MAXSEARCHRESULTS", limit)
+
+    try:
+        yield set_limit
+    finally:
+        search.config_set("MAXSEARCHRESULTS", previous)
+
+
 @pytest.fixture(
     params=[
         (RedisStore, None),
@@ -692,7 +711,9 @@ async def test_async_delayed_upgrader_does_not_drop_an_index_another_process_reb
     ids=["sync-plain", "sync-vector", "async-plain", "async-vector"],
 )
 async def namespace_store(
-    request: pytest.FixtureRequest, own_redis_url: str
+    request: pytest.FixtureRequest,
+    own_redis_url: str,
+    redis_protocol: int,
 ) -> AsyncIterator[RedisStore | AsyncRedisStore]:
     store_type, storage = request.param
     config = (
@@ -700,14 +721,26 @@ async def namespace_store(
         if storage
         else {}
     )
+    if redis_protocol == 3:
+        # Existing RESP3 setup uses a separate, unsupported legacy aggregate
+        # path. Prepare indexes through RESP2, then exercise RESP3 reads.
+        with RedisStore.from_conn_string(own_redis_url, **config) as bootstrap:
+            bootstrap.setup()
     # RedisStore's async API delegates to its synchronous batch implementation.
     if store_type is RedisStore:
-        with RedisStore.from_conn_string(own_redis_url, **config) as s:
-            s.setup()
+        with Redis.from_url(own_redis_url, protocol=redis_protocol) as client:
+            s = RedisStore(client, **config)
+            if redis_protocol == 2:
+                s.setup()
             yield s
     else:
-        async with AsyncRedisStore.from_conn_string(own_redis_url, **config) as s:
-            yield s
+        async with AsyncRedis.from_url(
+            own_redis_url, protocol=redis_protocol
+        ) as client:
+            async with AsyncRedisStore(redis_client=client, **config) as s:
+                if redis_protocol == 2:
+                    await s.setup()
+                yield s
 
 
 def _cleanup_keys(
@@ -886,6 +919,55 @@ async def test_list_namespaces_matches_case_before_depth_and_pagination(
     assert await s.alist_namespaces(max_depth=1, **conditions) == [("carol",)]
 
 
+@pytest.mark.parametrize(
+    "namespace_store",
+    [(RedisStore, None), (AsyncRedisStore, None)],
+    indirect=True,
+    ids=["sync", "async"],
+)
+@pytest.mark.parametrize("redis_protocol", [2, 3], ids=["resp2", "resp3"])
+async def test_list_namespaces_filters_past_the_search_result_cap(
+    namespace_store: RedisStore | AsyncRedisStore,
+    search_result_limit: Callable[[int], None],
+    subtests: pytest.Subtests,
+) -> None:
+    s = namespace_store
+    conditions = {
+        "suffix": {"suffix": ("docs",)},
+        "leading-wildcard": {"prefix": ("*", "*", "docs")},
+        "middle-wildcard": {"prefix": ("carol", "*", "docs")},
+        "prefix-and-suffix": {"prefix": ("carol",), "suffix": ("docs",)},
+    }
+    for name, condition in conditions.items():
+        with subtests.test(condition=name, phase="empty"):
+            assert await s.alist_namespaces(**condition) == []
+    # These candidates fill the first search page, including under a literal
+    # "carol" prefix, but none satisfy the full namespace condition.
+    await s.abatch(
+        [
+            PutOp(("carol", "noise", "other"), f"peer{i:04d}", {"text": "peer"})
+            for i in range(1000)
+        ]
+    )
+    wanted = [("carol", label, "docs") for label in ("aa", "bb", "cc")]
+    for ns in [("carol", "cc", "Docs"), *wanted]:
+        await s.aput(ns, "shared", {"text": "wanted"})
+    # A cap below a search page used to raise; a cap equal to a page silently
+    # hid the matches. Cursor traversal must handle both.
+    for cap in (100, 1000):
+        search_result_limit(cap)
+        for name, condition in conditions.items():
+            with subtests.test(condition=name, cap=cap):
+                assert await s.alist_namespaces(**condition) == wanted
+                assert (
+                    await s.alist_namespaces(offset=1, limit=1, **condition)
+                    == wanted[1:2]
+                )
+                assert await s.alist_namespaces(max_depth=1, **condition) == [
+                    ("carol",)
+                ]
+
+
 @pytest.mark.parametrize("operation", ["get", "search"])
 async def test_wrong_namespace_read_does_not_refresh_ttl(
     namespace_store: RedisStore | AsyncRedisStore,
@@ -906,7 +988,8 @@ async def test_wrong_namespace_read_does_not_refresh_ttl(
 
 
 async def test_vector_namespace_filter_does_not_overshoot_server_limit(
-    namespace_store: RedisStore | AsyncRedisStore, cleanup_client: Redis
+    namespace_store: RedisStore | AsyncRedisStore,
+    search_result_limit: Callable[[int], None],
 ) -> None:
     s = namespace_store
     if not s.index_config:
@@ -915,14 +998,10 @@ async def test_vector_namespace_filter_does_not_overshoot_server_limit(
         [PutOp(("Carol",), f"peer{i}", {"text": "hello"}) for i in range(24)]
         + [PutOp(("carol",), "target", {"text": "hello alpha"})]
     )
-    previous = next(iter(cleanup_client.ft().config_get("MAXSEARCHRESULTS").values()))
-    cleanup_client.ft().config_set("MAXSEARCHRESULTS", 30)
-    try:
-        found = await s.asearch(("carol",), query="hello", limit=1)
-        assert [item.key for item in found] == ["target"]
-        assert await s.asearch(("CAROL",), query="hello", limit=1) == []
-    finally:
-        cleanup_client.ft().config_set("MAXSEARCHRESULTS", previous)
+    search_result_limit(30)
+    found = await s.asearch(("carol",), query="hello", limit=1)
+    assert [item.key for item in found] == ["target"]
+    assert await s.asearch(("CAROL",), query="hello", limit=1) == []
 
 
 @pytest.mark.parametrize("label", ['  A, "quoted" \\ user  ', "Café 🦊"])
