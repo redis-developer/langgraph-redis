@@ -24,6 +24,7 @@ from typing import (
 from langgraph.store.base import (
     GetOp,
     IndexConfig,
+    InvalidNamespaceError,
     Item,
     ListNamespacesOp,
     Op,
@@ -41,11 +42,16 @@ from redis.commands.search.aggregation import AggregateRequest
 from redis.commands.search.query import Query
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
-from redisvl.query.filter import Tag, Text
+from redisvl.redis.connection import (
+    convert_index_info_to_schema,
+    normalize_index_fields,
+)
+from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
 from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
 
+from ._redisvl_compat import _tag_escaper
 from .token_unescaper import TokenUnescaper
 from .types import IndexType, RedisClientType
 
@@ -181,36 +187,53 @@ def _prefix_field() -> Dict[str, Any]:
 def _index_is_current(info: Dict[str, Any]) -> bool:
     """Whether an existing index (its FT.INFO) was created with STOPWORDS 0 and
     NOSTEM on ``prefix``. Indexes from earlier releases were not, and
-    ``setup()`` rebuilds them."""
-    stopwords = info.get("stopwords_list")
-    if stopwords is None or len(stopwords) > 0:
-        return False
-    for attr in info.get("attributes", []):
-        tokens = _attribute_tokens(attr)
-        if _attribute_name(tokens) == "prefix":
-            return "NOSTEM" in tokens
-    return False
+    ``setup()`` rebuilds them. RedisVL reads the reply in either protocol."""
+    # The converter can modify its input.
+    schema = convert_index_info_to_schema(copy.deepcopy(info))
+    return schema["index"].get("stopwords") == [] and any(
+        field["name"] == "prefix" and field.get("attrs", {}).get("no_stem", False)
+        for field in schema["fields"]
+    )
 
 
-def _attribute_tokens(attr: Any) -> list[str]:
-    """One FT.INFO attribute as a flat list of strings, whichever protocol
-    replied: RESP2 gives ``[key, value, ..., flag, ...]``, RESP3 a map whose
-    ``flags`` value lists the flags."""
-    if isinstance(attr, dict):
-        flat: list[Any] = []
-        for key, value in attr.items():
-            flat.append(key)
-            flat.extend(value if isinstance(value, (list, tuple)) else [value])
-    else:
-        flat = list(attr)
-    return [v.decode() if isinstance(v, bytes) else str(v) for v in flat]
+# The vector attributes a rebuild would change for the vectors already stored.
+_VECTOR_ATTRS = ("dims", "distance_metric", "algorithm", "datatype")
 
 
-def _attribute_name(tokens: list[str]) -> Optional[str]:
-    if "attribute" not in tokens:
-        return None
-    i = tokens.index("attribute")
-    return tokens[i + 1] if i + 1 < len(tokens) else None
+def _vector_field_conflicts(info: Dict[str, Any], configured: IndexSchema) -> list[str]:
+    """How the vector fields of an existing index (its FT.INFO) differ from
+    the ``configured`` schema, as ``"embedding: dims 4 -> 8"`` lines.
+
+    A rebuild recreates the index from the configured schema, so any
+    difference would drop the stored vectors from search."""
+    existing = {
+        field["name"]: field.get("attrs", {})
+        for field in convert_index_info_to_schema(copy.deepcopy(info))["fields"]
+        if field["type"] == "vector"
+    }
+    conflicts = []
+    for name, field in configured.fields.items():
+        if name not in existing or field.type != "vector":
+            continue
+        wanted = field.attrs.model_dump()
+        for attr in _VECTOR_ATTRS:
+            old, new = existing[name].get(attr), wanted.get(attr)
+            if str(old).lower() != str(getattr(new, "value", new)).lower():
+                conflicts.append(
+                    f"{name}: {attr} {old} -> {getattr(new, 'value', new)}"
+                )
+    return conflicts
+
+
+def _vector_conflict_error(index_name: str, conflicts: list[str]) -> ValueError:
+    return ValueError(
+        f"Search index {index_name!r} predates STOPWORDS 0 / NOSTEM on the "
+        "namespace field and needs a one-time rebuild, but its stored vectors "
+        f"do not match the configured index ({'; '.join(conflicts)}). "
+        "Rebuilding would drop those vectors from search, so setup() left the "
+        "index unchanged. Configure the store to match the stored vectors and "
+        "call setup() again."
+    )
 
 
 def _rebuild_lock_name(index_name: str) -> str:
@@ -321,6 +344,117 @@ class RedisDocument(TypedDict, total=False):
     ttl_minutes: Optional[float]
     expires_at: Optional[int]
     doc_id: str
+
+
+# Puts, deletes and gets find an item with a search query on its namespace (the
+# TEXT field "prefix") and key (the TAG field "key"), so keys and namespace labels
+# those queries can't match are rejected before a batch runs. The characters below
+# were found by writing, reading, overwriting and deleting a key and a label that
+# held each ASCII character (alone, first, last and in the middle) on Redis 7.4,
+# 8.2 and 8.10.
+
+# Redis strips these from both ends of each comma-separated part of a TAG value
+# and indexes nothing for a part that is left empty.
+_TAG_STRIPPED_CHARS = " \t\n\r\x0b\x0c"
+# The key query drops these from both ends of a key too (the space is escaped),
+# so a key that is "_" without them leaves a lone "_", a syntax error.
+_QUERY_STRIPPED_CHARS = "\t\n\r\x0b\x0c"
+# The query reads these as a break between words, so the query for a key holding
+# one misses the key and can match other keys instead (NUL is a syntax error).
+# Tab, line feed, VT, FF and CR are whitespace, so they aren't here: a key holding
+# nothing else is caught above, and inside a key they need escaping in the key
+# query instead.
+_KEY_UNQUERYABLE_CHARS = frozenset(
+    chr(c) for c in [*range(0x00, 0x09), *range(0x0E, 0x20), 0x7F]
+)
+# A label holding any of these can't be read back (NUL makes the query a syntax
+# error) or matches other labels made of the same words.
+_LABEL_CONTROL_CHARS = frozenset(chr(c) for c in [*range(0x00, 0x20), 0x7F])
+
+
+def _check_namespace(namespace: tuple[str, ...], *, allow_empty: bool = False) -> None:
+    """Raise InvalidNamespaceError for a namespace the store can't query.
+
+    Labels must be non-empty strings without "." (the store joins labels with
+    ".", so ("a.b",) would match ("a", "b")) or control characters. LangGraph's
+    BaseStore checks the same except control characters, in put() and aput()
+    only; this runs for every op. allow_empty keeps () for searching or listing
+    the whole store.
+    """
+    if not namespace and not allow_empty:
+        raise InvalidNamespaceError("Namespace cannot be empty.")
+    for label in namespace:
+        if not isinstance(label, str):
+            raise InvalidNamespaceError(
+                f"Invalid namespace label {label!r} found in {namespace}. Namespace "
+                f"labels must be strings, but got {type(label).__name__}."
+            )
+        if not label:
+            raise InvalidNamespaceError(
+                f"Namespace labels cannot be empty strings. Got {label!r} in "
+                f"{namespace}."
+            )
+        if "." in label:
+            raise InvalidNamespaceError(
+                f"Invalid namespace label {label!r} found in {namespace}. Namespace "
+                "labels cannot contain periods ('.')."
+            )
+        control = next((c for c in label if c in _LABEL_CONTROL_CHARS), None)
+        if control is not None:
+            raise InvalidNamespaceError(
+                f"Invalid namespace label {label!r} found in {namespace}. Namespace "
+                "labels cannot contain control characters "
+                f"(found U+{ord(control):04X})."
+            )
+
+
+def _key_error(namespace: tuple[str, ...], key: Any) -> Optional[str]:
+    """Why the store's key query can't match ``key``, or None if it can."""
+    if not isinstance(key, str):
+        return (
+            f"Store keys must be strings, but got {type(key).__name__} {key!r} in "
+            f"namespace {namespace}."
+        )
+    if not any(part.strip(_TAG_STRIPPED_CHARS) for part in key.split(",")):
+        return (
+            f"Store key {key!r} in namespace {namespace} has nothing Redis can "
+            "index: keys need a character other than commas and whitespace."
+        )
+    control = next((c for c in key if c in _KEY_UNQUERYABLE_CHARS), None)
+    if control is not None:
+        return (
+            f"Store key {key!r} in namespace {namespace} contains the control "
+            f"character U+{ord(control):04X}, which Redis search can't match."
+        )
+    if key.strip(_QUERY_STRIPPED_CHARS) == "_":
+        return (
+            f"Store key {key!r} in namespace {namespace} is a Redis search syntax "
+            "error: the query is left with a lone '_'."
+        )
+    return None
+
+
+def _check_key(namespace: tuple[str, ...], key: Any) -> None:
+    """Raise ValueError for a key that a put or delete can't match."""
+    error = _key_error(namespace, key)
+    if error is not None:
+        raise ValueError(error)
+
+
+def _check_op(op: Op) -> None:
+    """Raise ValueError for an op with a namespace or key the store can't query."""
+    if isinstance(op, PutOp):
+        _check_namespace(op.namespace)
+        _check_key(op.namespace, op.key)
+    elif isinstance(op, GetOp):
+        # Only the namespace: a get of a key _key_error() rejects finds nothing
+        # (see _get_batch_GET_ops_queries), so it doesn't fail the batch.
+        _check_namespace(op.namespace)
+    elif isinstance(op, SearchOp):
+        _check_namespace(op.namespace_prefix, allow_empty=True)
+    elif isinstance(op, ListNamespacesOp):
+        for condition in op.match_conditions or ():
+            _check_namespace(condition.path, allow_empty=True)
 
 
 class BaseRedisStore(Generic[RedisClientType, IndexType]):
@@ -708,8 +842,8 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     def _index_has_field(info: Dict[str, Any], name: str) -> bool:
         """Whether FT.INFO output lists an attribute called ``name``."""
         return any(
-            _attribute_name(_attribute_tokens(attr)) == name
-            for attr in info.get("attributes", [])
+            field.get("attribute") == name
+            for field in normalize_index_fields(copy.deepcopy(info))
         )
 
     @staticmethod
@@ -780,21 +914,49 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
         """
         namespace_groups = defaultdict(list)
         for idx, op in get_ops:
-            namespace_groups[op.namespace].append((idx, op.key))
+            # A key _key_error() rejects is never found: no put stores it, and its
+            # query misses it or is a syntax error that would fail every get in
+            # the batch (in abatch(), every call merged into it). So it's left
+            # out, and its get returns None like any missing key.
+            if _key_error(op.namespace, op.key) is None:
+                namespace_groups[op.namespace].append((idx, op.key))
 
         results: list[tuple[str, Sequence, tuple[str, ...], list]] = []
         for namespace, items in namespace_groups.items():
             keys = list(dict.fromkeys(key for _, key in items))
-            # Use Tag helper to properly escape all special characters
-            prefix_filter = Text("prefix") == _namespace_to_text(namespace)
+            # redisvl's Text filter turns a double quote into a space, so it
+            # can't match the escaped namespace that put() stored.
+            prefix_filter = f'@prefix:("{_namespace_to_text(namespace)}")'
             for start in range(0, len(keys), STORE_SEARCH_PAGE_SIZE):
                 chunk = keys[start : start + STORE_SEARCH_PAGE_SIZE]
-                key_filter = Tag("key") == chunk
+                key_filter = _key_tag_filter(chunk)
+                if key_filter is None:
+                    # Only empty keys, which are never stored, so they stay None.
+                    continue
                 filter_str = f"({prefix_filter} {key_filter})"
                 chunk_keys = set(chunk)
                 chunk_items = [(idx, key) for idx, key in items if key in chunk_keys]
                 results.append((filter_str, [], namespace, chunk_items))
         return results
+
+    def _validate_batch(self, grouped_ops: dict[type, list[tuple[int, Op]]]) -> None:
+        """Check every op in a batch before any of them reaches Redis.
+
+        A batch deletes the old documents of each written key op by op and writes
+        the new ones at the end, so an op that failed part-way through would leave
+        the ops before it half done. Raises ValueError (InvalidNamespaceError for a
+        namespace), as BaseStore does for input it can check up front.
+        """
+        for ops in grouped_ops.values():
+            for _, op in ops:
+                _check_op(op)
+                if isinstance(op, PutOp) and op.value is not None:
+                    # RedisVL checks the document fields that come from the
+                    # caller; the store fills in the rest.
+                    validate_object(
+                        self.store_index.schema,
+                        {"prefix": _namespace_to_text(op.namespace), "key": op.key},
+                    )
 
     def _prepare_batch_PUT_queries(
         self,
@@ -977,6 +1139,19 @@ def _search_cleanup_candidates(index: SearchIndex, query_text: str) -> Any:
     if results.total > len(results.docs):
         results = index.search(query.paging(0, results.total))
     return results
+
+
+def _key_tag_filter(keys: Iterable[str]) -> Optional[str]:
+    """Build the ``@key:{...}`` clause that matches any of ``keys``.
+
+    Empty keys are left out, as redisvl's ``Tag`` filter does: an empty
+    alternative is a syntax error that would fail the other keys in the same
+    query. Returns ``None`` if no key is left, so the caller can skip the query.
+    """
+    alternatives = [_tag_escaper.escape(key) for key in keys if key]
+    if not alternatives:
+        return None
+    return "@key:{" + "|".join(alternatives) + "}"
 
 
 def _decode_ns(ns: str) -> tuple[str, ...]:

@@ -6,15 +6,20 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import Any, AsyncIterator, Iterable, Optional, Sequence, cast
+from typing import Any, AsyncIterator, Iterable, Literal, Optional, Sequence, cast
 
 from langgraph.store.base import (
+    NOT_PROVIDED,
     GetOp,
     IndexConfig,
+    Item,
     ListNamespacesOp,
+    NamespacePath,
+    NotProvided,
     Op,
     PutOp,
     Result,
+    SearchItem,
     SearchOp,
     TTLConfig,
     ensure_embeddings,
@@ -27,7 +32,6 @@ from redisvl.exceptions import RedisSearchError
 from redisvl.index import AsyncSearchIndex
 from redisvl.query import FilterQuery, VectorQuery
 from redisvl.redis.connection import RedisConnectionFactory
-from redisvl.utils.token_escaper import TokenEscaper
 from ulid import ULID
 
 from langgraph.checkpoint.redis.util import unwrap_connection_errors
@@ -43,6 +47,8 @@ from langgraph.store.redis.base import (
     BaseRedisStore,
     RedisDocument,
     _aggregate_row_to_doc,
+    _check_key,
+    _check_namespace,
     _decode_ns,
     _ensure_string_or_literal,
     _filtered_search_request,
@@ -56,12 +62,14 @@ from langgraph.store.redis.base import (
     _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
+    _vector_conflict_error,
+    _vector_field_conflicts,
     logger,
 )
 
+from ._redisvl_compat import _tag_escaper
 from .token_unescaper import TokenUnescaper
 
-_token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 
@@ -280,6 +288,11 @@ class AsyncRedisStore(
                 blocking_timeout=REINDEX_WAIT_SECONDS,
             ):
                 if await self._index_outdated(index):
+                    conflicts = _vector_field_conflicts(
+                        await index.info(), index.schema
+                    )
+                    if conflicts:
+                        raise _vector_conflict_error(index.name, conflicts)
                     logger.warning(REBUILD_WARNING, index.name)
                     try:
                         await index.delete(drop=False)
@@ -500,6 +513,8 @@ class AsyncRedisStore(
         grouped_ops, num_ops = _group_ops(ops)
         results: list[Result] = [None] * num_ops
 
+        self._validate_batch(grouped_ops)
+
         tasks = []
 
         if GetOp in grouped_ops:
@@ -540,6 +555,80 @@ class AsyncRedisStore(
         await asyncio.gather(*tasks)
 
         return results
+
+    # AsyncBatchedBaseStore merges the ops of concurrent calls into one abatch(),
+    # which rejects the whole batch for one invalid op. These check each call
+    # before its op is queued, so an invalid call fails on its own, as aput()
+    # already does for LangGraph's namespace check.
+
+    async def aget(
+        self,
+        namespace: tuple[str, ...],
+        key: str,
+        *,
+        refresh_ttl: bool | None = None,
+    ) -> Item | None:
+        _check_namespace(namespace)
+        return await super().aget(namespace, key, refresh_ttl=refresh_ttl)
+
+    async def asearch(
+        self,
+        namespace_prefix: tuple[str, ...],
+        /,
+        *,
+        query: str | None = None,
+        filter: dict[str, Any] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        refresh_ttl: bool | None = None,
+    ) -> list[SearchItem]:
+        _check_namespace(namespace_prefix, allow_empty=True)
+        return await super().asearch(
+            namespace_prefix,
+            query=query,
+            filter=filter,
+            limit=limit,
+            offset=offset,
+            refresh_ttl=refresh_ttl,
+        )
+
+    async def aput(
+        self,
+        namespace: tuple[str, ...],
+        key: str,
+        value: dict[str, Any],
+        index: Literal[False] | list[str] | None = None,
+        *,
+        ttl: float | None | NotProvided = NOT_PROVIDED,
+    ) -> None:
+        _check_namespace(namespace)
+        _check_key(namespace, key)
+        await super().aput(namespace, key, value, index, ttl=ttl)
+
+    async def adelete(self, namespace: tuple[str, ...], key: str) -> None:
+        _check_namespace(namespace)
+        _check_key(namespace, key)
+        await super().adelete(namespace, key)
+
+    async def alist_namespaces(
+        self,
+        *,
+        prefix: NamespacePath | None = None,
+        suffix: NamespacePath | None = None,
+        max_depth: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[tuple[str, ...]]:
+        for path in (prefix, suffix):
+            if path is not None:
+                _check_namespace(path, allow_empty=True)
+        return await super().alist_namespaces(
+            prefix=prefix,
+            suffix=suffix,
+            max_depth=max_depth,
+            limit=limit,
+            offset=offset,
+        )
 
     def batch(self: AsyncRedisStore, ops: Iterable[Op]) -> list[Result]:
         """Execute batch of operations synchronously.
@@ -682,7 +771,7 @@ class AsyncRedisStore(
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
-            query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
+            query = f"@prefix:{namespace} @key:{{{_tag_escaper.escape(op.key)}}}"
             results = await _asearch_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:

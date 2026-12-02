@@ -30,7 +30,6 @@ from redisvl.exceptions import RedisSearchError
 from redisvl.index import SearchIndex
 from redisvl.query import FilterQuery, VectorQuery
 from redisvl.redis.connection import RedisConnectionFactory
-from redisvl.utils.token_escaper import TokenEscaper
 from ulid import ULID
 
 from langgraph.checkpoint.redis.util import unwrap_connection_errors
@@ -62,11 +61,13 @@ from langgraph.store.redis.base import (
     _row_to_item,
     _row_to_search_item,
     _search_cleanup_candidates,
+    _vector_conflict_error,
+    _vector_field_conflicts,
 )
 
+from ._redisvl_compat import _tag_escaper
 from .token_unescaper import TokenUnescaper
 
-_token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 
 logger = logging.getLogger(__name__)
@@ -255,6 +256,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 blocking_timeout=REINDEX_WAIT_SECONDS,
             ):
                 if self._index_outdated(index):
+                    conflicts = _vector_field_conflicts(index.info(), index.schema)
+                    if conflicts:
+                        raise _vector_conflict_error(index.name, conflicts)
                     logger.warning(REBUILD_WARNING, index.name)
                     try:
                         index.delete(drop=False)
@@ -315,6 +319,8 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         """Execute batch of operations."""
         grouped_ops, num_ops = _group_ops(ops)
         results: list[Result] = [None] * num_ops
+
+        self._validate_batch(grouped_ops)
 
         if GetOp in grouped_ops:
             self._batch_get_ops(
@@ -511,7 +517,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
-            query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
+            query = f"@prefix:{namespace} @key:{{{_tag_escaper.escape(op.key)}}}"
             results = _search_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:
