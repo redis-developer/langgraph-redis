@@ -42,9 +42,21 @@ The async variant:
 from langgraph.store.redis import AsyncRedisStore
 
 async with AsyncRedisStore.from_conn_string("redis://localhost:6379") as store:
-    await store.asetup()
+    await store.setup()
     # Use the store...
 ```
+
+### Upgrading Existing Stores
+
+Run `setup()` before using an existing store (`await store.setup()` for the async
+store). It backfills `namespace_exact` and `namespace_prefixes` and rebuilds
+older search indexes to support case-sensitive namespace reads, preserving
+stored items, vectors, and TTLs.
+Pause writers during this one-time migration and upgrade all writer processes
+before resuming: older versions do not populate the new namespace fields.
+
+Namespace listings apply suffix and wildcard conditions after retrieving
+candidates. These listings may read more documents than a literal prefix query.
 
 ## Store Operations
 

@@ -161,6 +161,7 @@ def store(request):
 
     # Adding the sort field needs a real search index; that is tested against
     # Redis in test_store_reads_past_ten_results.py. Here the index has it.
+    store._backfill_namespace_tags = MagicMock()  # type: ignore[method-assign]
     store._ensure_sort_field = MagicMock()  # type: ignore[method-assign]
     store._has_sort_field = True
     store.setup()
