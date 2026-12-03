@@ -174,11 +174,13 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         # Detect if we're connected to a Redis cluster
         self._detect_cluster_mode()
 
+        self._namespace_schema_ready = False
         with unwrap_connection_errors():
             self._create_or_rebuild_index(self.store_index)
             if self.index_config:
                 self._create_or_rebuild_index(self.vector_index)
             self._ensure_sort_field()
+            self._namespace_schema_ready = True
 
     def _ensure_sort_field(self) -> None:
         """Give an index and documents from before STORE_SORT_FIELD the field.
@@ -358,6 +360,16 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         results: list[Result] = [None] * num_ops
 
         self._validate_batch(grouped_ops)
+
+        if not self._namespace_schema_ready and any(
+            op_type in grouped_ops for op_type in (GetOp, SearchOp, ListNamespacesOp)
+        ):
+            indexes = [self.store_index]
+            if self.index_config:
+                indexes.append(self.vector_index)
+            for index in indexes:
+                self._check_namespace_schema(index.info(), index_name=index.name)
+            self._namespace_schema_ready = True
 
         if GetOp in grouped_ops:
             self._batch_get_ops(

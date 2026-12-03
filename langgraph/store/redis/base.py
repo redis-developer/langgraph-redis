@@ -149,10 +149,10 @@ def _namespace_fields() -> list[Dict[str, Any]]:
 
 
 class StoreSetupRequiredError(RuntimeError):
-    """The store index was created by an older version and lacks STORE_SORT_FIELD.
+    """A store or vector index lacks fields required by the current store schema.
 
     Call setup() once, with credentials that can alter the index and write to
-    the store, to add the field and backfill existing documents.
+    the store, to update the index and backfill existing documents.
     """
 
 
@@ -567,6 +567,8 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     cluster_mode: Optional[bool] = None
     # Set once this instance has seen STORE_SORT_FIELD in the store index
     _has_sort_field: bool = False
+    # Set after setup() or the first read validates the namespace fields.
+    _namespace_schema_ready: bool = False
     # Seconds setup() waits for the store index to finish indexing after adding
     # STORE_SORT_FIELD before it raises StoreIndexNotReadyError; set before setup()
     index_ready_timeout: float = 60.0
@@ -955,11 +957,25 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
             indexing = indexing.decode()
         return str(indexing) not in ("0", "0.0")
 
-    def _setup_required_error(self) -> StoreSetupRequiredError:
+    def _check_namespace_schema(self, info: Dict[str, Any], *, index_name: str) -> None:
+        missing = [
+            field
+            for field in NAMESPACE_FIELDS
+            if not self._index_has_field(info, field)
+        ]
+        if missing:
+            raise self._setup_required_error(missing, index_name=index_name)
+
+    def _setup_required_error(
+        self,
+        fields: Sequence[str] = (STORE_SORT_FIELD,),
+        *,
+        index_name: Optional[str] = None,
+    ) -> StoreSetupRequiredError:
         return StoreSetupRequiredError(
-            f"Store index '{self.store_index.name}' has no '{STORE_SORT_FIELD}' "
-            "field, which list_namespaces() needs. The index was created by an "
-            "older version: call setup() once to add the field and backfill "
+            f"Store index '{index_name or self.store_index.name}' lacks required "
+            f"fields: {', '.join(fields)}. The index was created by an "
+            "older version: call setup() once to update the index and backfill "
             "existing documents."
         )
 
