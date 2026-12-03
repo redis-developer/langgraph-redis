@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import os
 import socket
 import time
 import uuid
+from decimal import Decimal
+from typing import Any
 
 import pytest
 from redis import Redis as SyncRedis
@@ -12,6 +15,36 @@ from redisvl.redis.connection import RedisConnectionFactory
 from testcontainers.compose import DockerCompose
 
 VECTOR_TYPES = ["vector", "halfvec"]
+
+
+@pytest.fixture
+def typed_json_record() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Future wire values, built with the upstream codec rather than our writer."""
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    values = {
+        "amount": Decimal("1.10"),
+        "mapping": {1: "integer", "1": "string"},
+        "literal": {
+            "__interrupt__": True,
+            "value": {
+                "__send__": True,
+                "node": "literal",
+                "arg": {"__bytes__": "YQ=="},
+            },
+        },
+    }
+    serde = JsonPlusSerializer()
+    wire = {}
+    for key, value in values.items():
+        codec, data = serde.dumps_typed(value)
+        wire[key] = {
+            "__redis_jsonplus_typed__": True,
+            "type": codec,
+            "data": base64.b64encode(data).decode(),
+        }
+    return wire, values
+
 
 # Set this to pin the Compose project prefix. Left unset, every run gets a
 # prefix of its own. Runs that share a prefix share one project, so a run that

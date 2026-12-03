@@ -137,3 +137,36 @@ def test_checkpoint_dataclass_state_roundtrip(
     assert restored is not None
     payload = restored["channel_values"]["context"]
     assert payload == ConstructorEnvelopePayload(value="persisted")
+
+
+@pytest.mark.parametrize("codec", ["json", "redis-json-typed"])
+def test_serializer_reads_both_json_formats(
+    typed_json_record: tuple[dict, dict], codec: str
+) -> None:
+    wire, values = typed_json_record
+    serializer = JsonPlusRedisSerializer()
+    result = serializer.loads_typed((codec, json.dumps(wire).encode()))
+    assert result == (values if codec == "redis-json-typed" else wire)
+    write_codec, serialized = serializer.dumps_typed(wire)
+    assert write_codec == "json"
+    assert json.loads(serialized) == wire
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        {"__redis_jsonplus_typed__": False, "type": "bytes", "data": "YQ=="},
+        {"__redis_jsonplus_typed__": 1, "type": "bytes", "data": "YQ=="},
+        {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "YQ==", "extra": 1},
+        {"__redis_jsonplus_typed__": True, "type": "bytes"},
+        {"__redis_jsonplus_typed__": True, "type": [], "data": "YQ=="},
+        {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "!"},
+    ],
+)
+def test_typed_json_preserves_invalid_envelopes(literal: dict) -> None:
+    assert (
+        JsonPlusRedisSerializer().loads_typed(
+            ("redis-json-typed", json.dumps(literal).encode())
+        )
+        == literal
+    )
