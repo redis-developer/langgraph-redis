@@ -286,14 +286,16 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
             _type="hash" if is_hash else "ReJSON-RL",
         ):
             if is_hash:
-                prefix = self._redis.hget(key, "prefix")
+                prefix = cast("str | bytes | None", self._redis.hget(key, "prefix"))
                 if prefix is not None:
                     prefix = prefix.decode() if isinstance(prefix, bytes) else prefix
                     values = _namespace_values(_decode_ns(prefix))
                     args = [arg for pair in values.items() for arg in pair]
                     self._redis.eval(_BACKFILL_HASH_NAMESPACE, 1, key, *args)
             else:
-                prefixes = self._redis.json().get(key, "$.prefix")
+                prefixes = cast(
+                    Optional[list[str]], self._redis.json().get(key, "$.prefix")
+                )
                 if not prefixes:
                     continue
                 try:

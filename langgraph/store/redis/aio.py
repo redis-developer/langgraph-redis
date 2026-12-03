@@ -6,7 +6,16 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import Any, AsyncIterator, Iterable, Literal, Optional, Sequence, cast
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Iterable,
+    Literal,
+    Optional,
+    Sequence,
+    cast,
+)
 
 from langgraph.store.base import (
     NOT_PROVIDED,
@@ -320,21 +329,32 @@ class AsyncRedisStore(
             _type="hash" if is_hash else "ReJSON-RL",
         ):
             if is_hash:
-                prefix = await self._redis.hget(key, "prefix")
+                prefix = await cast(
+                    Awaitable[str | bytes | None], self._redis.hget(key, "prefix")
+                )
                 if prefix is not None:
                     prefix = prefix.decode() if isinstance(prefix, bytes) else prefix
                     values = _namespace_values(_decode_ns(prefix))
                     args = [arg for pair in values.items() for arg in pair]
-                    await self._redis.eval(_BACKFILL_HASH_NAMESPACE, 1, key, *args)
+                    await cast(
+                        Awaitable[int],
+                        self._redis.eval(_BACKFILL_HASH_NAMESPACE, 1, key, *args),
+                    )
             else:
-                prefixes = await self._redis.json().get(key, "$.prefix")
+                prefixes = await cast(
+                    Awaitable[Optional[list[str]]],
+                    self._redis.json().get(key, "$.prefix"),
+                )
                 if not prefixes:
                     continue
                 try:
                     for field, value in _namespace_values(
                         _decode_ns(prefixes[0])
                     ).items():
-                        await self._redis.json().set(key, f"$.{field}", value, nx=True)
+                        await cast(
+                            Awaitable[Optional[bool]],
+                            self._redis.json().set(key, f"$.{field}", value, nx=True),
+                        )
                 except ResponseError:
                     if await self._redis.exists(key):
                         raise
