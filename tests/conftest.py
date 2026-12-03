@@ -46,6 +46,17 @@ def typed_json_record() -> tuple[dict[str, Any], dict[str, Any]]:
     return wire, values
 
 
+@pytest.fixture
+def reserved_marker_literals() -> dict[str, dict[str, object]]:
+    return {
+        "typed": {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "YQ=="},
+        "interrupt": {"__interrupt__": True, "value": "x"},
+        "send": {"__send__": True, "node": "node", "arg": 1},
+        "bytes": {"__bytes__": "YQ=="},
+        "snapshot": {"__delta_snapshot__": True, "value": [1]},
+    }
+
+
 # Set this to pin the Compose project prefix. Left unset, every run gets a
 # prefix of its own. Runs that share a prefix share one project, so a run that
 # finishes tears down the Redis the others are still using.

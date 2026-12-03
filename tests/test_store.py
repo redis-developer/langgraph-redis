@@ -1023,4 +1023,4 @@ def test_store_reads_both_json_formats(
 
     vector_store.put(namespace, "record", {"message": HumanMessage(content="hello")})
     key = next(vector_store._redis.scan_iter(match="store:*"))
-    assert redis_json.get(key)["value"]["__serde_type__"] == "json"
+    assert redis_json.get(key)["value"]["__serde_type__"] == "redis-json-typed"

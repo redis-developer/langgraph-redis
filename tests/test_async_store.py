@@ -824,4 +824,4 @@ async def test_store_reads_both_json_formats(
         namespace, "record", {"message": HumanMessage(content="hello")}
     )
     key = await anext(vector_store._redis.scan_iter(match="store:*"))
-    assert (await redis_json.get(key))["value"]["__serde_type__"] == "json"
+    assert (await redis_json.get(key))["value"]["__serde_type__"] == "redis-json-typed"

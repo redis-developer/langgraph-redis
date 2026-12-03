@@ -273,7 +273,20 @@ class EnvelopeContainer:
     value: dict[str, Any]
 
 
-@pytest.mark.parametrize("literal", LITERAL_ENVELOPES)
+@pytest.mark.parametrize(
+    "literal",
+    LITERAL_ENVELOPES
+    + [
+        pytest.param({"__interrupt__": True, "value": "x"}, id="literal-interrupt"),
+        pytest.param(
+            {"__interrupt__": True, "value": "x", "id": "literal", "extra": 1},
+            id="literal-interrupt-extra-fields",
+        ),
+        pytest.param({"__send__": True, "node": "node", "arg": 1}, id="literal-send"),
+        pytest.param({"__bytes__": "YQ=="}, id="literal-bytes"),
+        pytest.param({"__delta_snapshot__": True, "value": [1]}, id="literal-snapshot"),
+    ],
+)
 @pytest.mark.parametrize("binary", [False, True], ids=["json", "msgpack-fallback"])
 def test_serializer_preserves_literal_envelopes(
     literal: dict[str, Any], binary: bool

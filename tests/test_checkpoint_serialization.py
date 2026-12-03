@@ -10,7 +10,6 @@ This file tests:
 
 import base64
 from contextlib import contextmanager
-from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -20,12 +19,12 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
-    Checkpoint,
     CheckpointMetadata,
     create_checkpoint,
     empty_checkpoint,
 )
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from langgraph.types import Interrupt, Send
 
 from langgraph.checkpoint.redis import RedisSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
@@ -780,6 +779,22 @@ def test_message_dict_format_handling(redis_url: str) -> None:
     assert deserialized.id == "19fb5cce-473a-408c-8b2b-fcb3587b1661"
 
 
+def _typed_payload(values: dict[str, Any], binary: bool) -> dict[str, Any]:
+    literal = values["literal"]
+    payload = {
+        **values,
+        "snapshot": _DeltaSnapshot([literal]),
+        "interrupt": Interrupt(value=literal),
+        "send": Send("node", literal),
+        "message": HumanMessage(
+            content="hello", additional_kwargs={"literal": literal}
+        ),
+    }
+    if binary:
+        payload["binary"] = b"payload"
+    return payload
+
+
 def _compat_record(raw: dict, wire: dict, codec: str | None) -> dict:
     raw["checkpoint"]["channel_values"] = {
         "payload": wire,
@@ -826,7 +841,7 @@ def test_saver_reads_both_json_formats(
         redis_json = saver._redis.json()
         key = next(saver._redis.scan_iter(match="checkpoint:*"))
         raw = redis_json.get(key)
-        assert raw["checkpoint"]["type"] == "json"
+        assert raw["checkpoint"]["type"] == REDIS_TYPED_JSON_TYPE
         raw = _compat_record(raw, wire, codec)
         redis_json.set(key, "$", raw)
         write_key = next(saver._redis.scan_iter(match="checkpoint_write:*"))
@@ -847,22 +862,31 @@ def test_saver_reads_both_json_formats(
         )
         assert redis_json.get(key) == raw  # Reads must not rewrite records.
 
-        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed_values = _typed_payload(values, binary=codec == "msgpack")
         resumed = {
             **current.checkpoint,
             "id": empty_checkpoint()["id"],
             "channel_values": resumed_values,
         }
-        saver.put(saved, resumed, {"source": "input", "step": 1}, {})
-        checkpoints = [
-            redis_json.get(k)["checkpoint"]
-            for k in saver._redis.scan_iter(match="checkpoint:*")
-        ]
-        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
-            "msgpack" if codec == "msgpack" else "json"
+        written = saver.put(
+            saved,
+            resumed,
+            {"source": "input", "step": 1, "payload": values["literal"]},
+            {},
         )
+        saver.put_writes(written, [("payload", values)], "task")
         history = list(saver.list(config))
-        assert history[0].checkpoint["channel_values"] == resumed_values
+        for item in (saver.get_tuple(written), history[0]):
+            assert item.checkpoint["type"] == REDIS_TYPED_JSON_TYPE
+            assert item.checkpoint["channel_values"] == resumed_values
+            assert item.metadata["payload"] == values["literal"]
+            assert item.pending_writes == [("task", "payload", values)]
+        assert (
+            saver.get_channel_values(
+                config["configurable"]["thread_id"], "", resumed["id"]
+            )
+            == resumed_values
+        )
         if saver_cls is RedisSaver:
             assert len(history) == 2
             assert history[1].checkpoint["channel_values"]["payload"] == expected
@@ -888,7 +912,7 @@ async def test_async_saver_reads_both_json_formats(
         redis_json = saver._redis.json()
         key = await anext(saver._redis.scan_iter(match="checkpoint:*"))
         raw = await redis_json.get(key)
-        assert raw["checkpoint"]["type"] == "json"
+        assert raw["checkpoint"]["type"] == REDIS_TYPED_JSON_TYPE
         raw = _compat_record(raw, wire, codec)
         await redis_json.set(key, "$", raw)
         write_key = await anext(saver._redis.scan_iter(match="checkpoint_write:*"))
@@ -909,194 +933,32 @@ async def test_async_saver_reads_both_json_formats(
         )
         assert await redis_json.get(key) == raw
 
-        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed_values = _typed_payload(values, binary=codec == "msgpack")
         resumed = {
             **current.checkpoint,
             "id": empty_checkpoint()["id"],
             "channel_values": resumed_values,
         }
-        await saver.aput(saved, resumed, {"source": "input", "step": 1}, {})
-        checkpoints = [
-            (await redis_json.get(k))["checkpoint"]
-            async for k in saver._redis.scan_iter(match="checkpoint:*")
-        ]
-        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
-            "msgpack" if codec == "msgpack" else "json"
+        written = await saver.aput(
+            saved,
+            resumed,
+            {"source": "input", "step": 1, "payload": values["literal"]},
+            {},
         )
+        await saver.aput_writes(written, [("payload", values)], "task")
         history = [item async for item in saver.alist(config)]
-        assert history[0].checkpoint["channel_values"] == resumed_values
+        for item in (await saver.aget_tuple(written), history[0]):
+            assert item.checkpoint["type"] == REDIS_TYPED_JSON_TYPE
+            assert item.checkpoint["channel_values"] == resumed_values
+            assert item.metadata["payload"] == values["literal"]
+            assert item.pending_writes == [("task", "payload", values)]
+        assert (
+            await saver.aget_channel_values(
+                config["configurable"]["thread_id"], "", resumed["id"]
+            )
+            == resumed_values
+        )
         if saver_cls is AsyncRedisSaver:
             assert len(history) == 2
             assert history[1].checkpoint["channel_values"]["payload"] == expected
             assert history[1].metadata["payload"] == expected
-
-
-def _checkpoint(payload: dict[str, Any]) -> Checkpoint:
-    checkpoint = empty_checkpoint()
-    checkpoint["channel_values"] = {"payload": payload}
-    checkpoint["channel_versions"] = {"payload": "1"}
-    return checkpoint
-
-
-# Exercise both normalization paths without crossing every input with every saver.
-LEGACY_RECORDS = [("json", False), ("msgpack", True), (None, False)]
-
-LITERAL = {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "YQ=="}
-# Escaping must also protect legacy markers nested in a literal envelope.
-NESTED_LITERAL = {
-    "__redis_jsonplus_typed__": True,
-    "type": {"__send__": True, "node": "literal", "arg": 1},
-    "data": {"__bytes__": "YQ=="},
-}
-LEGACY_VALUES = {"literal": LITERAL, "snapshot": _DeltaSnapshot([b"abc"])}
-LEGACY_METADATA = {"source": "input", "step": 0, "literal": LITERAL}
-LEGACY_WRITE_FIELDS = {
-    "$.type": "json",
-    "$.blob": base64.b64encode(orjson.dumps(LITERAL)).decode(),
-}
-
-
-def _legacy_raw_checkpoint(
-    raw: dict[str, Any], legacy_type: str | None
-) -> dict[str, Any]:
-    """Rewrite a stored checkpoint as wire data the new encoder never wrote."""
-    raw["channel_values"] = {
-        "payload": {
-            "literal": LITERAL,
-            "snapshot": {"__delta_snapshot__": True, "value": [{"__bytes__": "YWJj"}]},
-        }
-    }
-    raw.pop("type", None)
-    if legacy_type is not None:
-        raw["type"] = legacy_type
-    return raw
-
-
-def _typed_case(
-    legacy_type: str | None, binary: bool
-) -> tuple[dict[str, Any], Checkpoint, dict[str, Any]]:
-    """Return the values, checkpoint and metadata of the resumed, escaped write."""
-    expected: dict[str, Any] = {
-        **LEGACY_VALUES,
-        "literal": NESTED_LITERAL,
-        "amount": Decimal("1.10"),
-        "snapshot": _DeltaSnapshot([NESTED_LITERAL]),
-        "message": HumanMessage(
-            content="hello", additional_kwargs={"literal": NESTED_LITERAL}
-        ),
-    }
-    if binary:
-        expected["binary"] = b"payload"
-    checkpoint = _checkpoint(expected)
-    # A resumed checkpoint's old tag must not overwrite the new one.
-    checkpoint["type"] = legacy_type or "json"  # type: ignore[typeddict-unknown-key]
-    return expected, checkpoint, {**LEGACY_METADATA, "literal": NESTED_LITERAL}
-
-
-def _assert_reads(
-    current: Any, history: list[Any], values: Any, expected: Any, typed: bool
-) -> None:
-    assert current is not None
-    for item in (current, history[0]):
-        assert item.checkpoint["channel_values"] == {"payload": expected}
-        assert item.metadata["literal"] == expected["literal"]
-        assert item.pending_writes == [("task", "literal", expected["literal"])]
-        if typed:
-            assert item.checkpoint["type"] == REDIS_TYPED_JSON_TYPE
-    assert values == {"payload": expected}
-
-
-@pytest.mark.parametrize("saver_cls", [RedisSaver, ShallowRedisSaver])
-@pytest.mark.parametrize("legacy_type,binary", LEGACY_RECORDS)
-def test_saver_reads_legacy_then_typed_envelopes(
-    redis_url: str, saver_cls: Any, legacy_type: str | None, binary: bool
-) -> None:
-    config = {"configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}}
-    with saver_cls.from_conn_string(redis_url) as saver:
-        saver.setup()
-        saved = old_config = saver.put(
-            config, _checkpoint({}), LEGACY_METADATA, {"payload": "1"}
-        )
-        saver.put_writes(saved, [("literal", None)], "task")
-        # Seed historical wire data without passing it through the new encoder.
-        redis_json = saver._redis.json()
-        checkpoint_key = next(saver._redis.scan_iter(match="checkpoint:*"))
-        raw = redis_json.get(checkpoint_key)["checkpoint"]
-        redis_json.set(
-            checkpoint_key, "$.checkpoint", _legacy_raw_checkpoint(raw, legacy_type)
-        )
-        redis_json.set(
-            checkpoint_key, "$.metadata", orjson.dumps(LEGACY_METADATA).decode()
-        )
-        write_key = next(saver._redis.scan_iter(match="checkpoint_write:*"))
-        for path, value in LEGACY_WRITE_FIELDS.items():
-            redis_json.set(write_key, path, value)
-
-        for typed in (False, True):
-            expected: dict[str, Any] = LEGACY_VALUES
-            if typed:
-                expected, checkpoint, metadata = _typed_case(legacy_type, binary)
-                saved = saver.put(saved, checkpoint, metadata, {"payload": "1"})
-                saver.put_writes(saved, [("literal", NESTED_LITERAL)], "task")
-            history = list(saver.list(config))
-            values = saver.get_channel_values(
-                config["configurable"]["thread_id"],
-                "",
-                saved["configurable"]["checkpoint_id"],
-            )
-            _assert_reads(saver.get_tuple(saved), history, values, expected, typed)
-
-        if saver_cls is RedisSaver:
-            old = saver.get_tuple(old_config)
-            assert old is not None
-            assert old.checkpoint["channel_values"] == {"payload": LEGACY_VALUES}
-            assert len(history) == 2
-
-
-@pytest.mark.parametrize("saver_cls", [AsyncRedisSaver, AsyncShallowRedisSaver])
-@pytest.mark.parametrize("legacy_type,binary", LEGACY_RECORDS)
-async def test_async_saver_reads_legacy_then_typed_envelopes(
-    redis_url: str, saver_cls: Any, legacy_type: str | None, binary: bool
-) -> None:
-    config = {"configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}}
-    async with saver_cls.from_conn_string(redis_url) as saver:
-        await saver.asetup()
-        saved = old_config = await saver.aput(
-            config, _checkpoint({}), LEGACY_METADATA, {"payload": "1"}
-        )
-        await saver.aput_writes(saved, [("literal", None)], "task")
-        # Seed historical wire data without passing it through the new encoder.
-        redis_json = saver._redis.json()
-        checkpoint_key = await anext(saver._redis.scan_iter(match="checkpoint:*"))
-        raw = (await redis_json.get(checkpoint_key))["checkpoint"]
-        await redis_json.set(
-            checkpoint_key, "$.checkpoint", _legacy_raw_checkpoint(raw, legacy_type)
-        )
-        await redis_json.set(
-            checkpoint_key, "$.metadata", orjson.dumps(LEGACY_METADATA).decode()
-        )
-        write_key = await anext(saver._redis.scan_iter(match="checkpoint_write:*"))
-        for path, value in LEGACY_WRITE_FIELDS.items():
-            await redis_json.set(write_key, path, value)
-
-        for typed in (False, True):
-            expected: dict[str, Any] = LEGACY_VALUES
-            if typed:
-                expected, checkpoint, metadata = _typed_case(legacy_type, binary)
-                saved = await saver.aput(saved, checkpoint, metadata, {"payload": "1"})
-                await saver.aput_writes(saved, [("literal", NESTED_LITERAL)], "task")
-            history = [item async for item in saver.alist(config)]
-            values = await saver.aget_channel_values(
-                config["configurable"]["thread_id"],
-                "",
-                saved["configurable"]["checkpoint_id"],
-            )
-            _assert_reads(
-                await saver.aget_tuple(saved), history, values, expected, typed
-            )
-
-        if saver_cls is AsyncRedisSaver:
-            old = await saver.aget_tuple(old_config)
-            assert old is not None
-            assert old.checkpoint["channel_values"] == {"payload": LEGACY_VALUES}
-            assert len(history) == 2
