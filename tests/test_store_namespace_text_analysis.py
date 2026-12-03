@@ -22,21 +22,28 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Any, AsyncIterator, Callable, Iterator
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from langgraph.store.base import GetOp, PutOp
+from langgraph.store.base import (
+    GetOp,
+    ListNamespacesOp,
+    MatchCondition,
+    PutOp,
+    SearchOp,
+)
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redisvl.exceptions import RedisSearchError
-from redisvl.index import SearchIndex
+from redisvl.index import AsyncSearchIndex, SearchIndex
 from testcontainers.redis import RedisContainer
 
 from langgraph.store.redis import AsyncRedisStore, RedisStore
-from langgraph.store.redis.base import STORE_SORT_FIELD
+from langgraph.store.redis.base import STORE_SORT_FIELD, StoreSetupRequiredError
 from tests.embed_test_utils import CharacterEmbeddings
 
 NAMESPACE_FIELDS = ("namespace_exact", "namespace_prefixes")
@@ -743,6 +750,21 @@ async def namespace_store(
                 yield s
 
 
+@pytest.fixture
+async def namespace_reader(
+    namespace_store: RedisStore | AsyncRedisStore,
+) -> AsyncIterator[RedisStore | AsyncRedisStore]:
+    """A fresh reader over existing indexes, without calling setup()."""
+    s = namespace_store
+    if isinstance(s, RedisStore):
+        yield RedisStore(s._redis, index=s.index_config)
+    else:
+        async with AsyncRedisStore(
+            redis_client=s._redis, index=s.index_config
+        ) as reader:
+            yield reader
+
+
 def _cleanup_keys(
     client: Redis, store: RedisStore | AsyncRedisStore
 ) -> dict[str, list[Any]]:
@@ -1044,6 +1066,92 @@ async def test_namespace_fields_preserve_labels_and_wildcard_positions(
     )
 
 
+def _recreate_index_without_fields(
+    client: Redis,
+    index: SearchIndex | AsyncSearchIndex,
+    missing_fields: tuple[str, ...],
+    *,
+    recreate: bool = True,
+) -> None:
+    schema = index.schema.to_dict()
+    schema["fields"] = [
+        field for field in schema["fields"] if field["name"] not in missing_fields
+    ]
+    client.execute_command("FT.DROPINDEX", index.name)
+    if recreate:
+        SearchIndex.from_dict(schema, redis_client=client).create()
+
+
+@pytest.mark.parametrize(
+    ("index_kind", "missing_fields"),
+    [
+        ("store", NAMESPACE_FIELDS),
+        ("store", NAMESPACE_FIELDS[:1]),
+        ("store", NAMESPACE_FIELDS[1:]),
+        ("vector", NAMESPACE_FIELDS),
+    ],
+    ids=["legacy-store", "missing-exact", "missing-prefixes", "legacy-vector"],
+)
+async def test_namespace_reads_require_setup_on_legacy_index(
+    namespace_reader: RedisStore | AsyncRedisStore,
+    cleanup_client: Redis,
+    index_kind: str,
+    missing_fields: tuple[str, ...],
+) -> None:
+    reader = namespace_reader
+    if index_kind == "vector" and not reader.index_config:
+        pytest.skip("Requires a vector index")
+    ns = ("users", "docs")
+    await reader.aput(ns, "k", {"text": "hello"})
+    index = reader.store_index if index_kind == "store" else reader.vector_index
+    _recreate_index_without_fields(cleanup_client, index, missing_fields)
+
+    reads = [
+        GetOp(ns, "k"),
+        SearchOp(("users",)),
+        ListNamespacesOp(match_conditions=(MatchCondition("prefix", ("users",)),)),
+    ]
+    if reader.index_config:
+        reads.append(SearchOp(("users",), query="hello"))
+    for op in reads:
+        with pytest.raises(StoreSetupRequiredError, match=r"call setup\(\)") as exc:
+            await reader.abatch([op])
+        assert index.name in str(exc.value)
+        assert all(field in str(exc.value) for field in missing_fields)
+
+    if isinstance(reader, RedisStore):
+        reader.setup()
+    else:
+        await reader.setup()
+    results = await reader.abatch(reads)
+    assert results[0].value == {"text": "hello"}
+    assert [item.namespace for item in results[1]] == [ns]
+    assert results[2] == [ns]
+    if reader.index_config:
+        assert [item.namespace for item in results[3]] == [ns]
+
+
+async def test_namespace_schema_is_checked_once_on_existing_index(
+    namespace_reader: RedisStore | AsyncRedisStore,
+) -> None:
+    reader = namespace_reader
+    ns = ("users", "docs")
+    await reader.aput(ns, "k", {"text": "hello"})
+    indexes = [reader.store_index]
+    if reader.index_config:
+        indexes.append(reader.vector_index)
+    with ExitStack() as stack:
+        infos = [
+            stack.enter_context(patch.object(index, "info", wraps=index.info))
+            for index in indexes
+        ]
+        assert (await reader.aget(ns, "k")).value == {"text": "hello"}
+        assert [item.namespace for item in await reader.asearch(ns)] == [ns]
+        assert (await reader.aget(ns, "k")).namespace == ns
+        for info in infos:
+            info.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "namespace_store",
     [(RedisStore, "json"), (RedisStore, "hash"), (AsyncRedisStore, "json")],
@@ -1090,13 +1198,9 @@ async def test_setup_backfills_namespace_fields_without_changing_data_or_ttl(
     for key in unrelated:
         cleanup_client.set(key, "untouched")
     for index in indexes:
-        schema = index.schema.to_dict()
-        schema["fields"] = [
-            field for field in schema["fields"] if field["name"] not in missing_fields
-        ]
-        cleanup_client.execute_command("FT.DROPINDEX", index.name)
-        if recreate_legacy:
-            SearchIndex.from_dict(schema, redis_client=cleanup_client).create()
+        _recreate_index_without_fields(
+            cleanup_client, index, missing_fields, recreate=recreate_legacy
+        )
     for _ in range(2):
         if isinstance(s, RedisStore):
             s.setup()
