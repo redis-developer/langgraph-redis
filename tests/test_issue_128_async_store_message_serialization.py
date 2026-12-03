@@ -205,11 +205,12 @@ class TestIssue128AsyncMessageSerialization:
         assert item.value["name"] == "test"
 
 
-async def test_store_preserves_literal_envelopes(async_store: AsyncRedisStore) -> None:
-    literal = {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "YQ=="}
+async def test_store_preserves_literal_envelopes(
+    async_store: AsyncRedisStore, reserved_marker_literals: dict[str, dict[str, object]]
+) -> None:
     values = {
-        "native": {"literal": literal},
-        "typed": {"literal": literal, "amount": Decimal("1.10")},
+        "native": {"literal": reserved_marker_literals},
+        "typed": {"literal": reserved_marker_literals, "amount": Decimal("1.10")},
     }
     for key, value in values.items():
         await async_store.aput(("collision",), key, value)

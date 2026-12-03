@@ -298,9 +298,20 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             }
             return self._encode_constructor_envelope(type(obj), kwargs=processed_dict)
         elif isinstance(obj, dict):
-            # Escape caller dictionaries before introducing our own envelopes.
+            # Escape caller dictionaries matching reserved Redis marker envelopes.
+            # Genuine objects above introduce their markers without this branch.
             # Upstream msgpack restores the literal map without interpreting keys.
-            if _is_typed_envelope(obj):
+            keys = obj.keys()
+            if (
+                _is_typed_envelope(obj)
+                or (obj.get("__interrupt__") is True and "value" in obj)
+                or (obj.get("__send__") is True and keys == {"__send__", "node", "arg"})
+                or keys == {"__bytes__"}
+                or (
+                    obj.get("__delta_snapshot__") is True
+                    and keys == {"__delta_snapshot__", "value"}
+                )
+            ):
                 return self._encode_typed_value(obj)
             # RedisJSON requires string object keys. During msgpack-to-RedisJSON
             # normalization, preserve non-string keys in a typed envelope instead

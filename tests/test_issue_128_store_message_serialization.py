@@ -279,11 +279,12 @@ class TestIssue128MessageSerialization:
         assert item.value["name"] == "test"
 
 
-def test_store_preserves_literal_envelopes(store: RedisStore) -> None:
-    literal = {"__redis_jsonplus_typed__": True, "type": "bytes", "data": "YQ=="}
+def test_store_preserves_literal_envelopes(
+    store: RedisStore, reserved_marker_literals: dict[str, dict[str, object]]
+) -> None:
     values = {
-        "native": {"literal": literal},
-        "typed": {"literal": literal, "amount": Decimal("1.10")},
+        "native": {"literal": reserved_marker_literals},
+        "typed": {"literal": reserved_marker_literals, "amount": Decimal("1.10")},
     }
     for key, value in values.items():
         store.put(("collision",), key, value)

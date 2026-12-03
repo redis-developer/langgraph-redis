@@ -151,8 +151,8 @@ def test_serializer_reads_both_json_formats(
     result = serializer.loads_typed((codec, json.dumps(wire).encode()))
     assert result == (values if codec == "redis-json-typed" else wire)
     write_codec, serialized = serializer.dumps_typed(wire)
-    assert write_codec == "json"
-    assert json.loads(serialized) == wire
+    assert write_codec == REDIS_TYPED_JSON_TYPE
+    assert serializer.loads_typed((write_codec, serialized)) == wire
 
 
 @pytest.mark.parametrize(
