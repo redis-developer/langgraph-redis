@@ -14,6 +14,7 @@ Tests cover:
 - incomplete checkpoint and write searches are rejected before deleting thread data
 """
 
+import os
 import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -333,7 +334,7 @@ def redis_cluster_port() -> Iterator[int]:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     container = (
-        DockerContainer("redis:8")
+        DockerContainer(os.environ.get("REDIS_IMAGE", "redis:8"))
         .with_bind_ports(port, port)
         .with_command(
             f"redis-server --port {port} --cluster-enabled yes "
