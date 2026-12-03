@@ -940,3 +940,40 @@ def test_vector_update_with_score_verification_hash(
         results_new = store.search(("test",), query="dogs text")
         doc1_score = next((r.score for r in results_new if r.key == "doc1"), None)
         assert doc1_score is not None
+
+
+@pytest.mark.parametrize("codec", ["json", "redis-json-typed"])
+def test_store_reads_both_json_formats(
+    vector_store: RedisStore, typed_json_record: tuple[dict, dict], codec: str
+) -> None:
+    import json
+
+    from langchain_core.messages import HumanMessage
+
+    wire, values = typed_json_record
+    expected = {
+        "text": "compatibility",
+        **(values if codec == "redis-json-typed" else wire),
+    }
+    namespace = ("compatibility",)
+    vector_store.put(namespace, "record", {"text": "compatibility"})
+    key = next(vector_store._redis.scan_iter(match="store:*"))
+    redis_json = vector_store._redis.json()
+    assert redis_json.get(key)["value"] == {"text": "compatibility"}
+    wrapper = {
+        "__serde_type__": codec,
+        "__serde_data__": json.dumps({"text": "compatibility", **wire}),
+    }
+    redis_json.set(key, "$.value", wrapper)
+    assert vector_store.get(namespace, "record").value == expected
+    for query in (None, "compatibility"):
+        for filter in (None, {"text": "compatibility"}, {"text": "missing"}):
+            results = vector_store.search(namespace, query=query, filter=filter)
+            assert [item.value for item in results] == (
+                [] if filter == {"text": "missing"} else [expected]
+            )
+    assert redis_json.get(key)["value"] == wrapper
+
+    vector_store.put(namespace, "record", {"message": HumanMessage(content="hello")})
+    key = next(vector_store._redis.scan_iter(match="store:*"))
+    assert redis_json.get(key)["value"]["__serde_type__"] == "json"

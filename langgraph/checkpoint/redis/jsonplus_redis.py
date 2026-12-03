@@ -1,3 +1,5 @@
+import base64
+import binascii
 import dataclasses
 import logging
 from collections.abc import Callable, Sequence
@@ -7,6 +9,23 @@ import orjson
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 logger = logging.getLogger(__name__)
+
+_TYPED_VALUE_MARKER = "__redis_jsonplus_typed__"
+_TYPED_VALUE_KEYS = {_TYPED_VALUE_MARKER, "type", "data"}
+# Retain legacy decoding for backward compatibility; target removal in 1.0.0
+# alongside migration guidance.
+LEGACY_JSON_TYPE = "json"
+REDIS_TYPED_JSON_TYPE = "redis-json-typed"
+# Codec tags whose payload is JSON text.
+JSON_TYPES = frozenset({LEGACY_JSON_TYPE, REDIS_TYPED_JSON_TYPE})
+
+
+def _is_typed_envelope(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and set(obj) == _TYPED_VALUE_KEYS
+        and obj.get(_TYPED_VALUE_MARKER) is True
+    )
 
 
 def _interrupt_fields() -> set[str]:
@@ -58,6 +77,9 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
     3. Handles Interrupt objects with custom serialization/deserialization
     4. Applies parent's _reviver for security-checked object reconstruction
 
+    Reads accept legacy ``json`` and newer ``redis-json-typed`` payloads.
+    Writes retain the legacy format until the separate writer upgrade.
+
     In checkpoint 3.0, the serializer API uses only dumps_typed/loads_typed
     with tuple[str, bytes] signatures (changed from tuple[str, str] in 2.x).
     """
@@ -68,6 +90,18 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
         "checkpoint_ns",
         "parent_checkpoint_id",
     ]
+
+    def _decode_typed_value(self, obj: dict[str, Any]) -> Any:
+        """Decode a typed envelope written by a newer Redis serializer."""
+        type_ = obj["type"]
+        data = obj["data"]
+        if not isinstance(type_, str) or not isinstance(data, str):
+            return obj
+        try:
+            decoded = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            return obj
+        return super().loads_typed((type_, decoded))
 
     def _encode_constructor_envelope(
         self,
@@ -279,10 +313,12 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             return data_bytes
         elif type_ == "bytearray":
             return bytearray(data_bytes)
-        elif type_ == "json":
+        elif type_ in JSON_TYPES:
             # Use orjson for parsing, then apply our custom revival
             parsed = orjson.loads(data_bytes)
-            return self._revive_if_needed(parsed)
+            return self._revive_if_needed(
+                parsed, typed_values=type_ == REDIS_TYPED_JSON_TYPE
+            )
         elif type_ == "msgpack":
             # Handle backward compatibility with old checkpoints that used msgpack
             return super().loads_typed(data)
@@ -345,7 +381,13 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
 
         return cls(*args, **kwargs)
 
-    def _revive_if_needed(self, obj: Any) -> Any:
+    def _revive_if_needed(
+        self,
+        obj: Any,
+        *,
+        typed_values: bool = False,
+        decode_bytes: Callable[[str], bytes] | None = None,
+    ) -> Any:
         """Recursively apply reviver to handle LangChain and LangGraph serialized objects.
 
         This method is crucial for preventing MESSAGE_COERCION_FAILURE by ensuring
@@ -362,15 +404,33 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
 
         Args:
             obj: The object to potentially revive, which may be a dict, list, or primitive.
+            typed_values: Enable escaped typed envelopes for redis-json-typed data.
+            decode_bytes: Decode checkpoint-only Redis byte markers in the same pass.
 
         Returns:
             The revived object with LangChain/LangGraph objects properly reconstructed.
         """
+        # Decode envelopes before walking their contents, and never walk the
+        # restored object: it may itself be a literal marker-shaped dictionary.
+        if typed_values and _is_typed_envelope(obj):
+            return self._decode_typed_value(obj)
         if isinstance(obj, list):
-            return [self._revive_if_needed(item) for item in obj]
+            return [
+                self._revive_if_needed(
+                    item, typed_values=typed_values, decode_bytes=decode_bytes
+                )
+                for item in obj
+            ]
         if isinstance(obj, dict):
+            if decode_bytes is not None and set(obj) == {"__bytes__"}:
+                return decode_bytes(obj["__bytes__"])
             # Match json.loads(object_hook=...) semantics by reviving children first.
-            revived = {k: self._revive_if_needed(v) for k, v in obj.items()}
+            revived = {
+                k: self._revive_if_needed(
+                    v, typed_values=typed_values, decode_bytes=decode_bytes
+                )
+                for k, v in obj.items()
+            }
 
             if revived.get("lc") in (1, 2) and revived.get("type") == "constructor":
                 # If the dictionary is an lc constructor envelope
