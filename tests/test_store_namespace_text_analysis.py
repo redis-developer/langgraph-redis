@@ -928,6 +928,7 @@ async def test_list_namespaces_matches_case_before_depth_and_pagination(
 @pytest.mark.parametrize("redis_protocol", [2, 3], ids=["resp2", "resp3"])
 async def test_list_namespaces_filters_past_the_search_result_cap(
     namespace_store: RedisStore | AsyncRedisStore,
+    own_redis_url: str,
     search_result_limit: Callable[[int], None],
     subtests: pytest.Subtests,
 ) -> None:
@@ -943,15 +944,18 @@ async def test_list_namespaces_filters_past_the_search_result_cap(
             assert await s.alist_namespaces(**condition) == []
     # These candidates fill the first search page, including under a literal
     # "carol" prefix, but none satisfy the full namespace condition.
-    await s.abatch(
-        [
-            PutOp(("carol", "noise", "other"), f"peer{i:04d}", {"text": "peer"})
-            for i in range(1000)
-        ]
-    )
     wanted = [("carol", label, "docs") for label in ("aa", "bb", "cc")]
-    for ns in [("carol", "cc", "Docs"), *wanted]:
-        await s.aput(ns, "shared", {"text": "wanted"})
+    # RedisVL 0.31 does not normalize RESP3 search replies used during writes.
+    with Redis.from_url(own_redis_url, protocol=2) as client:
+        writer = RedisStore(client)
+        writer.batch(
+            [
+                PutOp(("carol", "noise", "other"), f"peer{i:04d}", {"text": "peer"})
+                for i in range(1000)
+            ]
+        )
+        for ns in [("carol", "cc", "Docs"), *wanted]:
+            writer.put(ns, "shared", {"text": "wanted"})
     # A cap below a search page used to raise; a cap equal to a page silently
     # hid the matches. Cursor traversal must handle both.
     for cap in (100, 1000):
