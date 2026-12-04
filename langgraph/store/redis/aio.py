@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import Any, AsyncIterator, Iterable, Optional, Sequence, cast
+from typing import Any, AsyncIterator, Iterable, Literal, Optional, Sequence, cast
 
 from langgraph.store.base import (
+    NOT_PROVIDED,
     GetOp,
     IndexConfig,
+    Item,
     ListNamespacesOp,
+    NamespacePath,
+    NotProvided,
     Op,
     PutOp,
     Result,
+    SearchItem,
     SearchOp,
     TTLConfig,
     ensure_embeddings,
@@ -23,31 +29,48 @@ from langgraph.store.base import (
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.query import Query
+from redis.exceptions import RedisError, ResponseError
+from redisvl.exceptions import RedisSearchError
 from redisvl.index import AsyncSearchIndex
 from redisvl.query import FilterQuery, VectorQuery
 from redisvl.redis.connection import RedisConnectionFactory
-from redisvl.utils.token_escaper import TokenEscaper
 from ulid import ULID
 
 from langgraph.checkpoint.redis.util import unwrap_connection_errors
 from langgraph.store.redis.base import (
+    REBUILD_LOCK_SECONDS,
+    REBUILD_WARNING,
     REDIS_KEY_SEPARATOR,
+    REINDEX_WAIT_SECONDS,
     STORE_PREFIX,
+    STORE_SEARCH_PAGE_SIZE,
+    STORE_SORT_FIELD,
     STORE_VECTOR_PREFIX,
     BaseRedisStore,
     RedisDocument,
+    _aggregate_row_to_doc,
+    _check_key,
+    _check_namespace,
     _decode_ns,
     _ensure_string_or_literal,
+    _filtered_search_request,
     _group_ops,
+    _index_is_current,
+    _indexing_done,
+    _is_missing_index,
+    _matches_filter,
     _namespace_to_text,
+    _rebuild_lock_name,
     _row_to_item,
     _row_to_search_item,
+    _vector_conflict_error,
+    _vector_field_conflicts,
     logger,
 )
 
+from ._redisvl_compat import _tag_escaper
 from .token_unescaper import TokenUnescaper
 
-_token_escaper = TokenEscaper()
 _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 
@@ -142,7 +165,14 @@ class AsyncRedisStore(
             self._redis = redis_client
 
     async def setup(self) -> None:
-        """Initialize store indices."""
+        """Create the store's search indexes, or bring existing ones up to date.
+
+        Safe to call on every start. An index created by a release before the
+        namespace field used STOPWORDS 0 / NOSTEM is rebuilt once: its
+        definition is dropped and recreated, the stored items are kept, and
+        this waits (up to ``REINDEX_WAIT_SECONDS``) for Redis to re-index them.
+        Pause other writers to the store while that one-time rebuild runs.
+        """
         # Handle embeddings in same way as sync store
         if self.index_config:
             self.embeddings = ensure_embeddings(
@@ -159,9 +189,157 @@ class AsyncRedisStore(
 
         # Create indices in Redis
         with unwrap_connection_errors():
-            await self.store_index.create(overwrite=False)
+            await self._create_or_rebuild_index(self.store_index)
             if self.index_config:
-                await self.vector_index.create(overwrite=False)
+                await self._create_or_rebuild_index(self.vector_index)
+            await self._ensure_sort_field()
+
+    async def _ensure_sort_field(self) -> None:
+        """Give an index and documents from before STORE_SORT_FIELD the field.
+
+        Adds the field to a store index created without it, waits up to
+        index_ready_timeout seconds for the rescan that starts, then sets the
+        field on every document that lacks it. Both steps do nothing once done,
+        and this runs only from setup(), so the caller chooses when it runs and
+        with which credentials. A document an older version writes after this
+        has run lacks the field; list_namespaces still returns it, after the
+        others and in no fixed order, and the next setup() fills it in.
+        """
+        search = self._redis.ft(self.store_index.name)
+        if not self._index_has_field(await self.store_index.info(), STORE_SORT_FIELD):
+            try:
+                await search.alter_schema_add([self._sort_field_definition()])
+            except ResponseError:
+                # Another process may have added it first.
+                info = await self.store_index.info()
+                if not self._index_has_field(info, STORE_SORT_FIELD):
+                    raise
+
+        # FT.ALTER rescans existing documents in the background, and pages read
+        # during the rescan can skip documents.
+        deadline = time.monotonic() + self.index_ready_timeout
+        while self._still_indexing(await self.store_index.info()):
+            if time.monotonic() >= deadline:
+                raise self._index_not_ready_error()
+            await asyncio.sleep(0.05)
+
+        attempted: set[str] = set()
+        while True:
+            request = self._missing_sort_field_request()
+            # redis-py's annotation for the async aggregate() leaves out
+            # AggregateRequest, which it accepts as the sync one does.
+            rows = (await search.aggregate(request)).rows  # type: ignore[arg-type]
+            backfill = [
+                (key, doc_id)
+                for key, doc_id in self._sort_field_backfill(rows)
+                if key not in attempted
+            ]
+            if not backfill:
+                self._has_sort_field = True
+                return
+            attempted.update(key for key, _ in backfill)
+            path = f"$.{STORE_SORT_FIELD}"
+            if self.cluster_mode:
+                outcomes: list[Any] = []
+                for key, doc_id in backfill:
+                    try:
+                        outcomes.append(
+                            await self._redis.json().set(  # type: ignore[misc]
+                                key, path, doc_id, nx=True
+                            )
+                        )
+                    except ResponseError as e:
+                        outcomes.append(e)
+            else:
+                pipeline = self._redis.pipeline(transaction=False)
+                for key, doc_id in backfill:
+                    pipeline.json().set(key, path, doc_id, nx=True)
+                outcomes = await pipeline.execute(raise_on_error=False)
+            for (key, _), outcome in zip(backfill, outcomes):
+                # A document deleted after the search found it cannot take a
+                # field; any other failure is real.
+                if isinstance(outcome, Exception) and await self._redis.exists(key):
+                    raise outcome
+
+    async def _create_or_rebuild_index(self, index: AsyncSearchIndex) -> None:
+        """Create ``index``, or rebuild it if an earlier release created it
+        without STOPWORDS 0 / NOSTEM on ``prefix``, then wait for indexing.
+
+        The rebuild drops only the index definition (never the documents) and
+        Redis re-indexes the existing documents in the background. Several
+        processes may run this at once: the drop and recreate run under a Redis
+        lock, after re-reading the index, so a process that saw the old index
+        cannot drop one another process has just rebuilt.
+        """
+        if await self._index_outdated(index):
+            # Decide again under the lock: another process may have rebuilt
+            # the index while this one waited, and must not lose it.
+            async with self._redis.lock(
+                _rebuild_lock_name(index.name),
+                timeout=REBUILD_LOCK_SECONDS,
+                blocking_timeout=REINDEX_WAIT_SECONDS,
+            ):
+                if await self._index_outdated(index):
+                    conflicts = _vector_field_conflicts(
+                        await index.info(), index.schema
+                    )
+                    if conflicts:
+                        raise _vector_conflict_error(index.name, conflicts)
+                    logger.warning(REBUILD_WARNING, index.name)
+                    try:
+                        await index.delete(drop=False)
+                    except RedisSearchError as e:
+                        if not _is_missing_index(e):
+                            raise
+                        # Dropped by a process outside the lock; create below.
+                    await self._create_index(index)
+        await self._create_index(index)
+        await self._wait_for_indexing(index)
+
+    async def _index_outdated(self, index: AsyncSearchIndex) -> bool:
+        """Whether ``index`` exists and predates STOPWORDS 0 / NOSTEM."""
+        try:
+            return await index.exists() and not _index_is_current(await index.info())
+        except RedisSearchError as e:
+            if not _is_missing_index(e):
+                raise
+            return False  # dropped by another process since exists()
+
+    async def _create_index(self, index: AsyncSearchIndex) -> None:
+        try:
+            await index.create(overwrite=False)  # no-op if it already exists
+        except RedisSearchError:
+            # Another process created it between the exists() check and FT.CREATE.
+            if not await index.exists():
+                raise
+
+    async def _wait_for_indexing(self, index: AsyncSearchIndex) -> None:
+        """Wait (up to REINDEX_WAIT_SECONDS) for Redis to finish indexing the
+        documents under ``index``, so the first operations see every item."""
+        deadline = time.monotonic() + REINDEX_WAIT_SECONDS
+        while True:
+            try:
+                if _indexing_done(await index.info()):
+                    return
+                missing = False
+            except RedisSearchError as e:
+                if not _is_missing_index(e):
+                    raise
+                missing = True  # another process is between drop and create
+            if time.monotonic() > deadline:
+                if missing:
+                    raise RedisSearchError(
+                        f"Search index {index.name!r} still does not exist "
+                        f"{REINDEX_WAIT_SECONDS:.0f}s after setup() created it."
+                    )
+                logger.warning(
+                    "Search index %r is still indexing after %.0fs; queries "
+                    "may miss items until it finishes.",
+                    index.name,
+                    REINDEX_WAIT_SECONDS,
+                )
+                return
+            await asyncio.sleep(0.05)
 
     async def _detect_cluster_mode(self) -> None:
         """Detect if the Redis client is a cluster client by inspecting its class."""
@@ -327,6 +505,8 @@ class AsyncRedisStore(
         grouped_ops, num_ops = _group_ops(ops)
         results: list[Result] = [None] * num_ops
 
+        self._validate_batch(grouped_ops)
+
         tasks = []
 
         if GetOp in grouped_ops:
@@ -368,6 +548,80 @@ class AsyncRedisStore(
 
         return results
 
+    # AsyncBatchedBaseStore merges the ops of concurrent calls into one abatch(),
+    # which rejects the whole batch for one invalid op. These check each call
+    # before its op is queued, so an invalid call fails on its own, as aput()
+    # already does for LangGraph's namespace check.
+
+    async def aget(
+        self,
+        namespace: tuple[str, ...],
+        key: str,
+        *,
+        refresh_ttl: bool | None = None,
+    ) -> Item | None:
+        _check_namespace(namespace)
+        return await super().aget(namespace, key, refresh_ttl=refresh_ttl)
+
+    async def asearch(
+        self,
+        namespace_prefix: tuple[str, ...],
+        /,
+        *,
+        query: str | None = None,
+        filter: dict[str, Any] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        refresh_ttl: bool | None = None,
+    ) -> list[SearchItem]:
+        _check_namespace(namespace_prefix, allow_empty=True)
+        return await super().asearch(
+            namespace_prefix,
+            query=query,
+            filter=filter,
+            limit=limit,
+            offset=offset,
+            refresh_ttl=refresh_ttl,
+        )
+
+    async def aput(
+        self,
+        namespace: tuple[str, ...],
+        key: str,
+        value: dict[str, Any],
+        index: Literal[False] | list[str] | None = None,
+        *,
+        ttl: float | None | NotProvided = NOT_PROVIDED,
+    ) -> None:
+        _check_namespace(namespace)
+        _check_key(namespace, key)
+        await super().aput(namespace, key, value, index, ttl=ttl)
+
+    async def adelete(self, namespace: tuple[str, ...], key: str) -> None:
+        _check_namespace(namespace)
+        _check_key(namespace, key)
+        await super().adelete(namespace, key)
+
+    async def alist_namespaces(
+        self,
+        *,
+        prefix: NamespacePath | None = None,
+        suffix: NamespacePath | None = None,
+        max_depth: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[tuple[str, ...]]:
+        for path in (prefix, suffix):
+            if path is not None:
+                _check_namespace(path, allow_empty=True)
+        return await super().alist_namespaces(
+            prefix=prefix,
+            suffix=suffix,
+            max_depth=max_depth,
+            limit=limit,
+            offset=offset,
+        )
+
     def batch(self: AsyncRedisStore, ops: Iterable[Op]) -> list[Result]:
         """Execute batch of operations synchronously.
 
@@ -394,6 +648,30 @@ class AsyncRedisStore(
             self.abatch(ops), asyncio.get_event_loop()
         ).result()
 
+    async def _search_all(self, query: FilterQuery) -> AsyncIterator[dict[str, Any]]:
+        """Yield every document in the store index that matches ``query``.
+
+        Pages through the matches with paginate(), sorted on the unique
+        STORE_SORT_FIELD so pages do not repeat or skip documents. A document
+        written or deleted between two pages can still shift the pages after it.
+        Raises StoreSetupRequiredError on an index setup() has not given the field,
+        and StoreIndexNotReadyError while the index is still indexing.
+        """
+        if not self._has_sort_field:
+            info = await self.store_index.info()
+            if not self._index_has_field(info, STORE_SORT_FIELD):
+                raise self._setup_required_error()
+            # Pages read while the index rescans its documents can skip some.
+            if self._still_indexing(info):
+                raise self._index_not_ready_error()
+            self._has_sort_field = True
+        query.sort_by(STORE_SORT_FIELD)
+        async for page in self.store_index.paginate(
+            query, page_size=STORE_SEARCH_PAGE_SIZE
+        ):
+            for doc in page:
+                yield doc
+
     async def _batch_get_ops(
         self,
         get_ops: Sequence[tuple[int, GetOp]],
@@ -405,12 +683,16 @@ class AsyncRedisStore(
         )  # Track keys that need TTL refreshed by op index
 
         for query, _, namespace, items in self._get_batch_GET_ops_queries(get_ops):
-            res = await self.store_index.search(Query(query))
             # Parse JSON from each document
-            key_to_row = {
-                json.loads(doc.json)["key"]: (json.loads(doc.json), doc.id)
-                for doc in res.docs
-            }
+            key_to_row: dict[str, tuple[dict[str, Any], str]] = {}
+            # At most one document per distinct key in this chunk
+            num_keys = len({key for _, key in items})
+            docs = await self.store_index.query(
+                FilterQuery(filter_expression=query, num_results=num_keys)
+            )
+            for doc in docs:
+                doc_id = doc.pop("id")
+                key_to_row[doc["key"]] = (doc, doc_id)
 
             for idx, key in items:
                 if key in key_to_row:
@@ -499,7 +781,7 @@ class AsyncRedisStore(
             # Delete matching documents
             for op in deletes:
                 prefix = _namespace_to_text(op.namespace)
-                query = f"(@prefix:{prefix} @key:{{{_token_escaper.escape(op.key)}}})"
+                query = f"(@prefix:{prefix} @key:{{{_tag_escaper.escape(op.key)}}})"
                 results = await self.store_index.search(query)
                 for doc in results.docs:
                     await self._redis.delete(doc.id)
@@ -560,7 +842,7 @@ class AsyncRedisStore(
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
-            query = f"@prefix:{namespace} @key:{{{_token_escaper.escape(op.key)}}}"
+            query = f"@prefix:{namespace} @key:{{{_tag_escaper.escape(op.key)}}}"
             results = await self.store_index.search(query)
 
             if self.cluster_mode:
@@ -616,6 +898,7 @@ class AsyncRedisStore(
             if "expires_at" in doc:
                 doc.pop("expires_at", None)
 
+            doc["doc_id"] = doc_id  # STORE_SORT_FIELD
             store_docs.append(doc)
             redis_key = f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
             store_keys.append(redis_key)
@@ -674,6 +957,38 @@ class AsyncRedisStore(
         # Now apply TTLs after all documents are loaded
         for main_key, (related_keys, ttl_minutes) in ttl_tracking.items():
             await self._apply_ttl_to_keys(main_key, related_keys, ttl_minutes)
+
+    async def _asearch_filtered(
+        self, query_str: str, filter: dict[str, Any], offset: int, limit: int
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return the key and document of each document matching query_str that passes filter.
+
+        Value fields aren't part of the search index, so the filter runs client-side and
+        offset and limit have to apply to the filtered documents. The documents are read
+        with a cursor, which reaches all of them, also beyond the server's FT.SEARCH limit.
+        """
+        matched: list[tuple[str, dict[str, Any]]] = []
+        res = await self.store_index.aggregate(
+            _filtered_search_request(query_str, offset, limit)
+        )
+        while True:
+            for row in res.rows:
+                store_key, data = _aggregate_row_to_doc(row)
+                if _matches_filter(data.get("value", {}), filter):
+                    matched.append((store_key, data))
+            cursor_id = res.cursor.cid if res.cursor else 0
+            if not cursor_id:
+                break
+            if len(matched) >= offset + limit:
+                try:
+                    await self._redis.execute_command(
+                        "FT.CURSOR", "DEL", self.store_index.name, cursor_id
+                    )
+                except RedisError:
+                    pass  # The cursor expires on its own after its idle timeout
+                break
+            res = await self.store_index.aggregate(res.cursor)
+        return matched[offset : offset + limit]
 
     async def _batch_search_ops(
         self,
@@ -787,20 +1102,10 @@ class AsyncRedisStore(
                             continue
 
                         # Apply value filters if needed
-                        if op.filter:
-                            matches = True
-                            value = store_doc.get("value", {})
-                            for key, expected in op.filter.items():
-                                actual = value.get(key)
-                                if isinstance(expected, list):
-                                    if actual not in expected:
-                                        matches = False
-                                        break
-                                elif actual != expected:
-                                    matches = False
-                                    break
-                            if not matches:
-                                continue
+                        if op.filter and not _matches_filter(
+                            store_doc.get("value", {}), op.filter
+                        ):
+                            continue
 
                         # If refresh_ttl is true, add to list for refreshing
                         if op.refresh_ttl:
@@ -849,37 +1154,25 @@ class AsyncRedisStore(
 
             else:
                 # Regular search
-                # Create a query with LIMIT and OFFSET parameters
-                query = Query(query_str).paging(offset, limit)
-
-                # Execute search with limit and offset applied by Redis
-                res = await self.store_index.search(query)
+                if op.filter:
+                    docs = await self._asearch_filtered(
+                        query_str, op.filter, offset, limit
+                    )
+                else:
+                    # Without a filter, Redis applies offset and limit directly
+                    res = await self.store_index.search(
+                        Query(query_str).paging(offset, limit)
+                    )
+                    docs = [(doc.id, json.loads(doc.json)) for doc in res.docs]
                 items = []
                 refresh_keys = []  # Track keys that need TTL refreshed
 
-                for doc in res.docs:
-                    data = json.loads(doc.json)
-                    # Apply value filters
-                    if op.filter:
-                        matches = True
-                        value = data.get("value", {})
-                        for key, expected in op.filter.items():
-                            actual = value.get(key)
-                            if isinstance(expected, list):
-                                if actual not in expected:
-                                    matches = False
-                                    break
-                            elif actual != expected:
-                                matches = False
-                                break
-                        if not matches:
-                            continue
-
+                for store_key, data in docs:
                     # If refresh_ttl is true, add the key to refresh list
                     if op.refresh_ttl:
-                        refresh_keys.append(doc.id)
+                        refresh_keys.append(store_key)
                         # Also find associated vector keys with same ID
-                        doc_id = doc.id.split(":")[-1]
+                        doc_id = store_key.split(":")[-1]
                         vector_key = (
                             f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
                         )
@@ -946,13 +1239,12 @@ class AsyncRedisStore(
 
             # Execute search with return_fields=["prefix"] to get just namespaces
             query = FilterQuery(filter_expression=base_query, return_fields=["prefix"])
-            res = await self.store_index.search(query)
 
             # Extract unique namespaces
             namespaces = set()
-            for doc in res.docs:
-                if hasattr(doc, "prefix"):
-                    ns = tuple(_token_unescaper.unescape(doc.prefix).split("."))
+            async for doc in self._search_all(query):
+                if "prefix" in doc:
+                    ns = tuple(_token_unescaper.unescape(doc["prefix"]).split("."))
                     # Apply max_depth if specified
                     if op.max_depth is not None:
                         ns = ns[: op.max_depth]
