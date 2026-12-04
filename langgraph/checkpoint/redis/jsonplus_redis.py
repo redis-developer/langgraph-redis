@@ -2,7 +2,9 @@ import base64
 import binascii
 import dataclasses
 import logging
+import math
 from collections.abc import Callable, Sequence
+from enum import Enum
 from typing import Any
 
 import orjson
@@ -77,8 +79,9 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
     3. Handles Interrupt objects with custom serialization/deserialization
     4. Applies parent's _reviver for security-checked object reconstruction
 
-    Reads accept legacy ``json`` and newer ``redis-json-typed`` payloads.
-    Writes retain the legacy format until the separate writer upgrade.
+    New JSON payloads use ``redis-json-typed`` so typed-value envelopes are only
+    interpreted in data written with escaping enabled. Legacy ``json`` payloads
+    retain their previous marker semantics.
 
     In checkpoint 3.0, the serializer API uses only dumps_typed/loads_typed
     with tuple[str, bytes] signatures (changed from tuple[str, str] in 2.x).
@@ -90,6 +93,35 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
         "checkpoint_ns",
         "parent_checkpoint_id",
     ]
+
+    @classmethod
+    def is_native_json_value(cls, obj: Any) -> bool:
+        """Return whether JSON can store a value without changing its meaning.
+
+        Exact type checks are intentional: ``Enum`` members and scalar
+        subclasses can be accepted by JSON encoders while losing their type.
+        """
+        if obj is None or type(obj) in (str, bool, int):
+            return True
+        if type(obj) is float:
+            return math.isfinite(obj)
+        if type(obj) in (list, tuple):
+            return all(cls.is_native_json_value(item) for item in obj)
+        if type(obj) is dict:
+            return all(
+                type(key) is str and cls.is_native_json_value(value)
+                for key, value in obj.items()
+            )
+        return False
+
+    def _encode_typed_value(self, obj: Any) -> dict[str, Any]:
+        """Wrap an upstream-serialized value in a RedisJSON-safe envelope."""
+        type_, data = super().dumps_typed(obj)
+        return {
+            _TYPED_VALUE_MARKER: True,
+            "type": type_,
+            "data": base64.b64encode(bytes(data)).decode("ascii"),
+        }
 
     def _decode_typed_value(self, obj: dict[str, Any]) -> Any:
         """Decode a typed envelope written by a newer Redis serializer."""
@@ -165,14 +197,23 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             if hasattr(obj, "to_json"):
                 json_dict = obj.to_json()
                 if isinstance(json_dict, dict) and "lc" in json_dict:
-                    # Already in LC format, return as-is
-                    return json_dict
+                    # Already in LC format; preserve typed values in its fields.
+                    return self._preprocess_redis_json(json_dict)
 
-            # For other objects, encode with constructor args
-            # Pass the class and the instance's __dict__ as kwargs
-            return self._encode_constructor_envelope(
-                type(obj), kwargs=obj.__dict__ if hasattr(obj, "__dict__") else {}
-            )
+            # For other objects with instance state, encode with constructor kwargs.
+            if hasattr(obj, "__dict__"):
+                return self._encode_constructor_envelope(
+                    type(obj),
+                    kwargs={
+                        key: self._preprocess_redis_json(value)
+                        for key, value in obj.__dict__.items()
+                    },
+                )
+
+            # Built-in and extension types without __dict__ must not be encoded
+            # as an empty constructor. Delegate to the upstream msgpack codec,
+            # which preserves types such as Decimal, timedelta and frozenset.
+            return self._encode_typed_value(obj)
         except (AttributeError, KeyError, ValueError, TypeError):
             # For types we can't handle, raise TypeError
             raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
@@ -257,6 +298,26 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             }
             return self._encode_constructor_envelope(type(obj), kwargs=processed_dict)
         elif isinstance(obj, dict):
+            # Escape caller dictionaries matching reserved Redis marker envelopes.
+            # Genuine objects above introduce their markers without this branch.
+            # Upstream msgpack restores the literal map without interpreting keys.
+            keys = obj.keys()
+            if (
+                _is_typed_envelope(obj)
+                or (obj.get("__interrupt__") is True and "value" in obj)
+                or (obj.get("__send__") is True and keys == {"__send__", "node", "arg"})
+                or keys == {"__bytes__"}
+                or (
+                    obj.get("__delta_snapshot__") is True
+                    and keys == {"__delta_snapshot__", "value"}
+                )
+            ):
+                return self._encode_typed_value(obj)
+            # RedisJSON requires string object keys. During msgpack-to-RedisJSON
+            # normalization, preserve non-string keys in a typed envelope instead
+            # of allowing orjson.OPT_NON_STR_KEYS to coerce or merge them.
+            if encode_bytes is not None and any(type(key) is not str for key in obj):
+                return self._encode_typed_value(obj)
             return {
                 k: self._preprocess_redis_json(v, encode_bytes=encode_bytes)
                 for k, v in obj.items()
@@ -268,8 +329,22 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
             ]
             # Preserve tuple type
             return tuple(processed) if isinstance(obj, tuple) else processed
-        else:
+        elif isinstance(obj, Enum):
+            # orjson writes str/int Enum members as their raw value. Upstream
+            # msgpack revives allowed members and degrades blocked ones to the
+            # raw value, which is what JSON alone would have stored.
+            return self._encode_typed_value(obj)
+        elif self.is_native_json_value(obj):
             return obj
+        elif hasattr(obj, "to_json") or hasattr(obj, "__dict__"):
+            # Keep LangChain and ordinary constructor objects on the existing
+            # default-handler path.
+            return obj
+        else:
+            # orjson has native encoders for datetime, date, time and UUID, but
+            # those encodings discard the Python type. The upstream codec also
+            # covers Decimal, timedelta, frozenset, deque and non-finite floats.
+            return self._encode_typed_value(obj)
 
     def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
         """Serialize using orjson for JSON.
@@ -291,7 +366,7 @@ class JsonPlusRedisSerializer(JsonPlusSerializer):
                 processed_obj = self._preprocess_redis_json(obj)
                 # Try orjson first with custom default handler
                 json_bytes = orjson.dumps(processed_obj, default=self._default_handler)
-                return "json", json_bytes
+                return REDIS_TYPED_JSON_TYPE, json_bytes
             except (TypeError, orjson.JSONEncodeError):
                 # Fall back to parent's msgpack serialization for bytes in nested structures
                 return super().dumps_typed(obj)

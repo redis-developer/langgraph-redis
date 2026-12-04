@@ -9,7 +9,10 @@ from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 from langgraph.checkpoint.redis import RedisSaver
-from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
+from langgraph.checkpoint.redis.jsonplus_redis import (
+    REDIS_TYPED_JSON_TYPE,
+    JsonPlusRedisSerializer,
+)
 
 
 @dataclasses.dataclass
@@ -43,7 +46,7 @@ def test_dataclass_roundtrip_when_constructor_helper_is_unavailable(
     )
     result = serializer.loads_typed((type_str, data_bytes))
 
-    assert type_str == "json"
+    assert type_str == REDIS_TYPED_JSON_TYPE
     assert result["payload"] == ConstructorEnvelopePayload(value="ok")
 
 
@@ -148,8 +151,8 @@ def test_serializer_reads_both_json_formats(
     result = serializer.loads_typed((codec, json.dumps(wire).encode()))
     assert result == (values if codec == "redis-json-typed" else wire)
     write_codec, serialized = serializer.dumps_typed(wire)
-    assert write_codec == "json"
-    assert json.loads(serialized) == wire
+    assert write_codec == REDIS_TYPED_JSON_TYPE
+    assert serializer.loads_typed((write_codec, serialized)) == wire
 
 
 @pytest.mark.parametrize(

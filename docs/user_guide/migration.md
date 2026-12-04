@@ -11,19 +11,21 @@ details, refer to the migration documents in the repository root:
 - [`MIGRATION_0.1.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.1.0.md) -- initial migration guide
 - [`MIGRATION_0.2.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.2.0.md) -- migration from 0.1.x to 0.2.0
 
-## Preparing for typed Redis JSON records
+## Typed Redis JSON writes
 
-This compatibility release can read both legacy records and records tagged
-`redis-json-typed`, including checkpoint metadata, pending writes, and store
-values. It continues writing the legacy format. Reads do not rewrite records.
+New serialized JSON writes use the `redis-json-typed` codec tag, preserving
+supported Python types and escaping literal dictionaries that resemble internal
+markers. Existing records remain readable without a migration. Reads do not
+rewrite historical records; resuming a thread creates new checkpoints without
+converting its older history or pending writes.
 
-Upgrade every worker to this release or later before deploying the subsequent
-release that enables typed writes. Once typed records have been written, the
-oldest supported rollback target is this compatibility release.
+Before deploying this writer release, upgrade every worker to the preceding
+compatibility release or later. Once typed records have been written, the oldest
+supported rollback target is that compatibility release.
 
-Reader compatibility does not make legacy writes lossless: a compatibility
-worker that rewrites a typed value still has the existing serialization
-limitations. The subsequent writer release addresses those limitations.
+Workers still running the compatibility release retain the legacy serialization
+limitations when rewriting typed values. Complete the writer upgrade to obtain
+lossless serialization for the supported types.
 
 We target removing legacy decoding in **1.0.0**, with migration guidance at that
 time.

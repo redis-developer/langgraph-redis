@@ -6,6 +6,7 @@ properly handles LangChain message serialization.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import AsyncIterator
 
 import pytest
@@ -127,7 +128,9 @@ class TestIssue128AsyncMessageSerialization:
                 },
             )
 
-        results = await async_store.asearch(namespace)
+        results = await async_store.asearch(
+            namespace, filter={"topic": ["topic_0", "topic_1", "topic_2"]}
+        )
         assert len(results) == 3
 
         for result in results:
@@ -199,3 +202,19 @@ class TestIssue128AsyncMessageSerialization:
         assert item is not None
         assert item.value["data"] == b"async binary content"
         assert item.value["name"] == "test"
+
+
+async def test_store_preserves_literal_envelopes(
+    async_store: AsyncRedisStore, reserved_marker_literals: dict[str, dict[str, object]]
+) -> None:
+    values = {
+        "native": {"literal": reserved_marker_literals},
+        "typed": {"literal": reserved_marker_literals, "amount": Decimal("1.10")},
+    }
+    for key, value in values.items():
+        await async_store.aput(("collision",), key, value)
+        item = await async_store.aget(("collision",), key)
+        assert item is not None
+        assert item.value == value
+    items = await async_store.asearch(("collision",))
+    assert {item.key: item.value for item in items} == values

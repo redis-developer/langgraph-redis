@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import orjson
 import pytest
+from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -22,10 +23,13 @@ from langgraph.checkpoint.base import (
     create_checkpoint,
     empty_checkpoint,
 )
+from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from langgraph.types import Interrupt, Send
 
 from langgraph.checkpoint.redis import RedisSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.checkpoint.redis.ashallow import AsyncShallowRedisSaver
+from langgraph.checkpoint.redis.jsonplus_redis import REDIS_TYPED_JSON_TYPE
 from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
 
 
@@ -476,7 +480,7 @@ def test_langchain_message_serialization(redis_url: str) -> None:
 
     # Serialize
     type_, data = serializer.dumps_typed(human_msg)
-    assert type_ == "json"
+    assert type_ == REDIS_TYPED_JSON_TYPE
     # Checkpoint 3.0: dumps_typed now returns bytes
     assert isinstance(data, bytes)
 
@@ -599,14 +603,16 @@ def test_issue_181_msgpack_checkpoint_keeps_messages_json_safe() -> None:
 
     # The mixed bytes payload forces msgpack fallback, but the Redis document
     # must still be fully JSON-safe.
-    assert dumped["type"] == "msgpack"
+    assert dumped["type"] == REDIS_TYPED_JSON_TYPE
     assert isinstance(dumped["channel_values"]["messages"][0], dict)
     assert dumped["channel_values"]["messages"][0]["id"][-1] == "HumanMessage"
     assert dumped["channel_values"]["binary"] == {"__bytes__": "YWJj"}
 
     restored = saver._load_checkpoint(
         dumped,
-        saver._deserialize_channel_values(dumped["channel_values"]),
+        saver._deserialize_channel_values(
+            dumped["channel_values"], type_=dumped["type"]
+        ),
         [],
     )
 
@@ -647,10 +653,16 @@ def test_msgpack_checkpoint_with_non_string_keys_remains_json_safe() -> None:
 
     dumped = saver._dump_checkpoint(checkpoint)
 
-    assert dumped["type"] == "msgpack"
-    assert dumped["channel_values"]["mapping"] == {"1": "one", "2": "two"}
+    assert dumped["type"] == REDIS_TYPED_JSON_TYPE
+    stored_mapping = dumped["channel_values"]["mapping"]
+    assert stored_mapping["__redis_jsonplus_typed__"] is True
     assert isinstance(dumped["channel_values"]["messages"][0], dict)
     assert dumped["channel_values"]["binary"] == {"__bytes__": "YWJj"}
+
+    restored = saver._deserialize_channel_values(
+        dumped["channel_values"], type_=dumped["type"]
+    )
+    assert restored["mapping"] == {1: "one", 2: "two"}
 
 
 def test_subgraph_state_history_pending_sends(redis_url: str) -> None:
@@ -767,6 +779,22 @@ def test_message_dict_format_handling(redis_url: str) -> None:
     assert deserialized.id == "19fb5cce-473a-408c-8b2b-fcb3587b1661"
 
 
+def _typed_payload(values: dict[str, Any], binary: bool) -> dict[str, Any]:
+    literal = values["literal"]
+    payload = {
+        **values,
+        "snapshot": _DeltaSnapshot([literal]),
+        "interrupt": Interrupt(value=literal),
+        "send": Send("node", literal),
+        "message": HumanMessage(
+            content="hello", additional_kwargs={"literal": literal}
+        ),
+    }
+    if binary:
+        payload["binary"] = b"payload"
+    return payload
+
+
 def _compat_record(raw: dict, wire: dict, codec: str | None) -> dict:
     raw["checkpoint"]["channel_values"] = {
         "payload": wire,
@@ -813,7 +841,7 @@ def test_saver_reads_both_json_formats(
         redis_json = saver._redis.json()
         key = next(saver._redis.scan_iter(match="checkpoint:*"))
         raw = redis_json.get(key)
-        assert raw["checkpoint"]["type"] == "json"
+        assert raw["checkpoint"]["type"] == REDIS_TYPED_JSON_TYPE
         raw = _compat_record(raw, wire, codec)
         redis_json.set(key, "$", raw)
         write_key = next(saver._redis.scan_iter(match="checkpoint_write:*"))
@@ -834,22 +862,31 @@ def test_saver_reads_both_json_formats(
         )
         assert redis_json.get(key) == raw  # Reads must not rewrite records.
 
-        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed_values = _typed_payload(values, binary=codec == "msgpack")
         resumed = {
             **current.checkpoint,
             "id": empty_checkpoint()["id"],
             "channel_values": resumed_values,
         }
-        saver.put(saved, resumed, {"source": "input", "step": 1}, {})
-        checkpoints = [
-            redis_json.get(k)["checkpoint"]
-            for k in saver._redis.scan_iter(match="checkpoint:*")
-        ]
-        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
-            "msgpack" if codec == "msgpack" else "json"
+        written = saver.put(
+            saved,
+            resumed,
+            {"source": "input", "step": 1, "payload": values["literal"]},
+            {},
         )
+        saver.put_writes(written, [("payload", values)], "task")
         history = list(saver.list(config))
-        assert history[0].checkpoint["channel_values"] == resumed_values
+        for item in (saver.get_tuple(written), history[0]):
+            assert item.checkpoint["type"] == REDIS_TYPED_JSON_TYPE
+            assert item.checkpoint["channel_values"] == resumed_values
+            assert item.metadata["payload"] == values["literal"]
+            assert item.pending_writes == [("task", "payload", values)]
+        assert (
+            saver.get_channel_values(
+                config["configurable"]["thread_id"], "", resumed["id"]
+            )
+            == resumed_values
+        )
         if saver_cls is RedisSaver:
             assert len(history) == 2
             assert history[1].checkpoint["channel_values"]["payload"] == expected
@@ -875,7 +912,7 @@ async def test_async_saver_reads_both_json_formats(
         redis_json = saver._redis.json()
         key = await anext(saver._redis.scan_iter(match="checkpoint:*"))
         raw = await redis_json.get(key)
-        assert raw["checkpoint"]["type"] == "json"
+        assert raw["checkpoint"]["type"] == REDIS_TYPED_JSON_TYPE
         raw = _compat_record(raw, wire, codec)
         await redis_json.set(key, "$", raw)
         write_key = await anext(saver._redis.scan_iter(match="checkpoint_write:*"))
@@ -896,22 +933,31 @@ async def test_async_saver_reads_both_json_formats(
         )
         assert await redis_json.get(key) == raw
 
-        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed_values = _typed_payload(values, binary=codec == "msgpack")
         resumed = {
             **current.checkpoint,
             "id": empty_checkpoint()["id"],
             "channel_values": resumed_values,
         }
-        await saver.aput(saved, resumed, {"source": "input", "step": 1}, {})
-        checkpoints = [
-            (await redis_json.get(k))["checkpoint"]
-            async for k in saver._redis.scan_iter(match="checkpoint:*")
-        ]
-        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
-            "msgpack" if codec == "msgpack" else "json"
+        written = await saver.aput(
+            saved,
+            resumed,
+            {"source": "input", "step": 1, "payload": values["literal"]},
+            {},
         )
+        await saver.aput_writes(written, [("payload", values)], "task")
         history = [item async for item in saver.alist(config)]
-        assert history[0].checkpoint["channel_values"] == resumed_values
+        for item in (await saver.aget_tuple(written), history[0]):
+            assert item.checkpoint["type"] == REDIS_TYPED_JSON_TYPE
+            assert item.checkpoint["channel_values"] == resumed_values
+            assert item.metadata["payload"] == values["literal"]
+            assert item.pending_writes == [("task", "payload", values)]
+        assert (
+            await saver.aget_channel_values(
+                config["configurable"]["thread_id"], "", resumed["id"]
+            )
+            == resumed_values
+        )
         if saver_cls is AsyncRedisSaver:
             assert len(history) == 2
             assert history[1].checkpoint["channel_values"]["payload"] == expected

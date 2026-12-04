@@ -31,6 +31,7 @@ from langgraph.checkpoint.redis.util import (
 )
 
 from .jsonplus_redis import (
+    JSON_TYPES,
     LEGACY_JSON_TYPE,
     REDIS_TYPED_JSON_TYPE,
     JsonPlusRedisSerializer,
@@ -411,7 +412,7 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
         type_, data = self.serde.dumps_typed(checkpoint)
 
         # Decode the serialized data - handle both JSON and msgpack
-        if type_ == "json":
+        if type_ in JSON_TYPES:
             checkpoint_data = cast(dict, orjson.loads(data))
         else:
             checkpoint_data = cast(dict, self.serde.loads_typed((type_, data)))
@@ -422,6 +423,9 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                 checkpoint_data = cast(
                     dict, self._msgpack_to_redis_json(checkpoint_data)
                 )
+                # The persisted representation is JSON produced by the new
+                # normalizer, even though serialization fell back to msgpack.
+                type_ = REDIS_TYPED_JSON_TYPE
 
         # Ensure channel_versions are always strings to fix issue #40
         if "channel_versions" in checkpoint_data:
