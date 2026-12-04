@@ -27,6 +27,7 @@ from langgraph.store.base import (
     InvalidNamespaceError,
     Item,
     ListNamespacesOp,
+    MatchCondition,
     Op,
     PutOp,
     SearchItem,
@@ -42,10 +43,12 @@ from redis.commands.search.aggregation import AggregateRequest
 from redis.commands.search.query import Query
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
+from redisvl.query.filter import FilterExpression, Tag
 from redisvl.redis.connection import (
     convert_index_info_to_schema,
     normalize_index_fields,
 )
+from redisvl.redis.utils import convert_bytes, make_dict
 from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
@@ -77,13 +80,79 @@ STORE_SEARCH_PAGE_SIZE = 1000
 # so list_namespaces has a unique sort key. setup() adds it to an index created
 # before the field existed and backfills documents written without it.
 STORE_SORT_FIELD = "doc_id"
+NAMESPACE_FIELDS = ("namespace_exact", "namespace_prefixes")
+
+# HSETNX alone would recreate a HASH vector that expires during the backfill.
+_BACKFILL_HASH_NAMESPACE = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    for i = 1, #ARGV, 2 do
+        redis.call('HSETNX', KEYS[1], ARGV[i], ARGV[i + 1])
+    end
+    return 1
+end
+return 0
+"""
+
+
+def _namespace_backfill_pattern(prefix: str) -> str:
+    """SCAN takes a glob; a configured index prefix is a literal string."""
+    return "".join("\\" + char if char in "*?[]\\" else char for char in prefix) + "*"
+
+
+def _encode_namespace(namespace: Sequence[str]) -> str:
+    """Keep label boundaries, punctuation and whitespace literal in TAG values."""
+    return ".".join(label.encode().hex() for label in namespace)
+
+
+def _namespace_values(namespace: Sequence[str]) -> dict[str, str]:
+    """Encode the complete namespace and every ancestor for JSON or HASH."""
+    prefixes = [
+        _encode_namespace(namespace[:depth]) for depth in range(1, len(namespace) + 1)
+    ]
+    return {
+        "namespace_exact": _encode_namespace(namespace),
+        "namespace_prefixes": ",".join(prefixes),
+    }
+
+
+def _namespace_filter(path: Sequence[str], *, exact: bool = False) -> FilterExpression:
+    """Select the namespace in Redis before ranking or pagination."""
+    if not path:
+        return FilterExpression("*")
+    field = "namespace_exact" if exact else "namespace_prefixes"
+    return Tag(field) == _encode_namespace(path)
+
+
+def _matches_namespace_conditions(
+    namespace: tuple[str, ...],
+    conditions: Optional[Sequence[MatchCondition]],
+) -> bool:
+    """Apply listing patterns to whole labels, with * matching one label."""
+    for condition in conditions or ():
+        path = condition.path
+        if len(namespace) < len(path):
+            return False
+        start = 0 if condition.match_type == "prefix" else len(namespace) - len(path)
+        if any(
+            expected != "*" and actual != expected
+            for actual, expected in zip(namespace[start:], path)
+        ):
+            return False
+    return True
+
+
+def _namespace_fields() -> list[Dict[str, Any]]:
+    return [
+        {"name": name, "type": "tag", "attrs": {"case_sensitive": True}}
+        for name in NAMESPACE_FIELDS
+    ]
 
 
 class StoreSetupRequiredError(RuntimeError):
-    """The store index was created by an older version and lacks STORE_SORT_FIELD.
+    """A store or vector index lacks fields required by the current store schema.
 
     Call setup() once, with credentials that can alter the index and write to
-    the store, to add the field and backfill existing documents.
+    the store, to update the index and backfill existing documents.
     """
 
 
@@ -98,7 +167,11 @@ FILTER_READ_SIZE = 100
 
 
 def _filtered_search_request(
-    query_str: str, offset: int, limit: int
+    query_str: str,
+    offset: int,
+    limit: int,
+    *,
+    load_fields: Sequence[str] = ("@__key", "$"),
 ) -> AggregateRequest:
     """Build the cursor request that reads every document matching query_str.
 
@@ -108,9 +181,20 @@ def _filtered_search_request(
     """
     return (
         AggregateRequest(query_str)
-        .load("@__key", "$")
+        .load(*load_fields)
         .cursor(count=max(offset + limit, FILTER_READ_SIZE))
     )
+
+
+def _namespace_cursor_page(result: Any) -> tuple[list[dict[str, Any]], int]:
+    """Normalize namespace cursor replies from RESP2 and RESP3."""
+    if isinstance(result, (list, tuple)):
+        reply, cursor_id = convert_bytes(result)
+        rows = [row["extra_attributes"] for row in reply["results"]]
+    else:
+        cursor_id = result.cursor.cid if result.cursor else 0
+        rows = [make_dict(convert_bytes(row)) for row in result.rows]
+    return rows, int(cursor_id)
 
 
 def _aggregate_row_to_doc(row: list[Any]) -> tuple[str, dict[str, Any]]:
@@ -174,8 +258,8 @@ def _apply_filter_operator(actual: Any, operator: str, operand: Any) -> bool:
     raise ValueError(f"Unsupported operator: {operator}")
 
 
-# The namespace is indexed as TEXT so prefix/suffix queries work, but it is an
-# identifier, not prose: with the index defaults RediSearch drops stopwords
+# Cleanup still queries the TEXT field "prefix", which holds namespace
+# identifiers rather than prose: with the index defaults RediSearch drops stopwords
 # ("a", "the", "of", ...) and stems terms, so ("a",) is never indexed under its
 # namespace, ``@prefix:(a) @key:{k}`` collapses to ``@key:{k}`` (matching every
 # namespace), and ("running",) matches ("runs",). Every index carrying this
@@ -185,14 +269,25 @@ def _prefix_field() -> Dict[str, Any]:
 
 
 def _index_is_current(info: Dict[str, Any]) -> bool:
-    """Whether an existing index (its FT.INFO) was created with STOPWORDS 0 and
-    NOSTEM on ``prefix``. Indexes from earlier releases were not, and
-    ``setup()`` rebuilds them. RedisVL reads the reply in either protocol."""
+    """Check namespace fields using RedisVL's RESP2/RESP3 schema conversion."""
     # The converter can modify its input.
     schema = convert_index_info_to_schema(copy.deepcopy(info))
-    return schema["index"].get("stopwords") == [] and any(
-        field["name"] == "prefix" and field.get("attrs", {}).get("no_stem", False)
-        for field in schema["fields"]
+    return (
+        schema["index"].get("stopwords") == []
+        and any(
+            field["name"] == "prefix" and field.get("attrs", {}).get("no_stem", False)
+            for field in schema["fields"]
+        )
+        and all(
+            any(
+                field["name"] == name
+                and field["type"] == "tag"
+                and field.get("attrs", {}).get("case_sensitive", False)
+                and field.get("attrs", {}).get("separator", ",") == ","
+                for field in schema["fields"]
+            )
+            for name in NAMESPACE_FIELDS
+        )
     )
 
 
@@ -227,8 +322,8 @@ def _vector_field_conflicts(info: Dict[str, Any], configured: IndexSchema) -> li
 
 def _vector_conflict_error(index_name: str, conflicts: list[str]) -> ValueError:
     return ValueError(
-        f"Search index {index_name!r} predates STOPWORDS 0 / NOSTEM on the "
-        "namespace field and needs a one-time rebuild, but its stored vectors "
+        f"Search index {index_name!r} needs a one-time namespace schema rebuild, "
+        "but its stored vectors "
         f"do not match the configured index ({'; '.join(conflicts)}). "
         "Rebuilding would drop those vectors from search, so setup() left the "
         "index unchanged. Configure the store to match the stored vectors and "
@@ -270,8 +365,8 @@ def _indexing_done(info: Dict[str, Any]) -> bool:
 
 # Logged when setup() rebuilds an index from an earlier release.
 REBUILD_WARNING = (
-    "Rebuilding search index %r: it predates STOPWORDS 0 / NOSTEM on the "
-    "namespace field. Stored items are kept and re-indexed in the background. "
+    "Rebuilding search index %r for the current namespace schema. "
+    "Stored items are kept and re-indexed in the background. "
     "Until that finishes, put() and delete() from other processes can miss "
     "existing items (leaving duplicates or undeleted items), so pause other "
     "writers to this store during the upgrade."
@@ -296,6 +391,7 @@ SCHEMAS = [
         },
         "fields": [
             _prefix_field(),
+            *_namespace_fields(),
             {"name": "key", "type": "tag"},
             {"name": "created_at", "type": "numeric"},
             {"name": "updated_at", "type": "numeric"},
@@ -313,6 +409,7 @@ SCHEMAS = [
         },
         "fields": [
             _prefix_field(),
+            *_namespace_fields(),
             {"name": "key", "type": "tag"},
             {"name": "field_name", "type": "tag"},
             {"name": "embedding", "type": "vector"},
@@ -337,6 +434,8 @@ C = TypeVar("C", bound=Union[Redis, AsyncRedis])
 
 class RedisDocument(TypedDict, total=False):
     prefix: str
+    namespace_exact: str
+    namespace_prefixes: str
     key: str
     value: Optional[str]
     created_at: int
@@ -346,8 +445,7 @@ class RedisDocument(TypedDict, total=False):
     doc_id: str
 
 
-# Puts, deletes and gets find an item with a search query on its namespace (the
-# TEXT field "prefix") and key (the TAG field "key"), so keys and namespace labels
+# Cleanup still queries the TEXT field "prefix" and TAG field "key", so keys and namespace labels
 # those queries can't match are rejected before a batch runs. The characters below
 # were found by writing, reading, overwriting and deleting a key and a label that
 # held each ASCII character (alone, first, last and in the middle) on Redis 7.4,
@@ -469,6 +567,8 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     cluster_mode: Optional[bool] = None
     # Set once this instance has seen STORE_SORT_FIELD in the store index
     _has_sort_field: bool = False
+    # Set after setup() or the first read validates the namespace fields.
+    _namespace_schema_ready: bool = False
     # Seconds setup() waits for the store index to finish indexing after adding
     # STORE_SORT_FIELD before it raises StoreIndexNotReadyError; set before setup()
     index_ready_timeout: float = 60.0
@@ -623,6 +723,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
             },
             "fields": [
                 _prefix_field(),
+                *_namespace_fields(),
                 {"name": "key", "type": "tag"},
                 {"name": "created_at", "type": "numeric"},
                 {"name": "updated_at", "type": "numeric"},
@@ -656,6 +757,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
             },
             "fields": [
                 _prefix_field(),
+                *_namespace_fields(),
                 {"name": "key", "type": "tag"},
                 {"name": "field_name", "type": "tag"},
                 {"name": "embedding", "type": "vector"},
@@ -855,11 +957,25 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
             indexing = indexing.decode()
         return str(indexing) not in ("0", "0.0")
 
-    def _setup_required_error(self) -> StoreSetupRequiredError:
+    def _check_namespace_schema(self, info: Dict[str, Any], *, index_name: str) -> None:
+        missing = [
+            field
+            for field in NAMESPACE_FIELDS
+            if not self._index_has_field(info, field)
+        ]
+        if missing:
+            raise self._setup_required_error(missing, index_name=index_name)
+
+    def _setup_required_error(
+        self,
+        fields: Sequence[str] = (STORE_SORT_FIELD,),
+        *,
+        index_name: Optional[str] = None,
+    ) -> StoreSetupRequiredError:
         return StoreSetupRequiredError(
-            f"Store index '{self.store_index.name}' has no '{STORE_SORT_FIELD}' "
-            "field, which list_namespaces() needs. The index was created by an "
-            "older version: call setup() once to add the field and backfill "
+            f"Store index '{index_name or self.store_index.name}' lacks required "
+            f"fields: {', '.join(fields)}. The index was created by an "
+            "older version: call setup() once to update the index and backfill "
             "existing documents."
         )
 
@@ -924,9 +1040,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
         results: list[tuple[str, Sequence, tuple[str, ...], list]] = []
         for namespace, items in namespace_groups.items():
             keys = list(dict.fromkeys(key for _, key in items))
-            # redisvl's Text filter turns a double quote into a space, so it
-            # can't match the escaped namespace that put() stored.
-            prefix_filter = f'@prefix:("{_namespace_to_text(namespace)}")'
+            prefix_filter = str(_namespace_filter(namespace, exact=True))
             for start in range(0, len(keys), STORE_SEARCH_PAGE_SIZE):
                 chunk = keys[start : start + STORE_SEARCH_PAGE_SIZE]
                 key_filter = _key_tag_filter(chunk)
@@ -994,8 +1108,11 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
                         ).timestamp()
                     )
 
+                namespace_values = _namespace_values(op.namespace)
                 doc = RedisDocument(
                     prefix=_namespace_to_text(op.namespace),
+                    namespace_exact=namespace_values["namespace_exact"],
+                    namespace_prefixes=namespace_values["namespace_prefixes"],
                     key=op.key,
                     value=self._serialize_value(op.value),
                     created_at=now,
@@ -1033,15 +1150,10 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
         embedding_requests = []
 
         for idx, op in search_ops:
-            filter_conditions = []
-            if op.namespace_prefix:
-                prefix = _namespace_to_text(op.namespace_prefix)
-                filter_conditions.append(f"@prefix:{prefix}*")
-
             if op.query and self.index_config:
                 embedding_requests.append((idx, op.query))
 
-            query = " ".join(filter_conditions) if filter_conditions else "*"
+            query = str(_namespace_filter(op.namespace_prefix))
             limit = op.limit if op.limit is not None else 10
             offset = op.offset if op.offset is not None else 0
             params = [limit, offset]
@@ -1052,23 +1164,26 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     def _get_batch_list_namespaces_queries(
         self,
         list_ops: Sequence[tuple[int, ListNamespacesOp]],
-    ) -> list[tuple[str, list]]:
+    ) -> list[tuple[str, bool]]:
         """Convert list namespaces operations into Redis queries."""
         queries = []
         for _, op in list_ops:
             conditions = []
-            if op.match_conditions:
-                for condition in op.match_conditions:
-                    if condition.match_type == "prefix":
-                        path = _namespace_to_text(condition.path, handle_wildcards=True)
-                        conditions.append(f"@prefix:{path}*")
-                    elif condition.match_type == "suffix":
-                        path = _namespace_to_text(condition.path, handle_wildcards=True)
-                        conditions.append(f"@prefix:*{path}")
+            for condition in op.match_conditions or ():
+                if condition.match_type == "prefix":
+                    # A literal leading prefix narrows the candidate set.
+                    # Suffixes and wildcard positions are checked after retrieval.
+                    path = condition.path
+                    literal = path[: path.index("*")] if "*" in path else path
+                    if literal:
+                        conditions.append(str(_namespace_filter(literal)))
 
             query = " ".join(conditions) if conditions else "*"
-            params = [op.limit, op.offset] if op.limit or op.offset else []
-            queries.append((query, params))
+            use_cursor = any(
+                condition.match_type == "suffix" or "*" in condition.path
+                for condition in op.match_conditions or ()
+            )
+            queries.append((query, use_cursor))
 
         return queries
 
