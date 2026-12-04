@@ -37,6 +37,13 @@ class IntegerValue(IntEnum):
     VALUE = 1
 
 
+class SlottedValue:
+    __slots__ = ("value",)
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
 ENUM_CASES: dict[str, Enum] = {
     "string-enum": StringValue.VALUE,
     "integer-enum": IntegerValue.VALUE,
@@ -75,6 +82,21 @@ def test_serializer_preserves_python_types(value: Any) -> None:
     restored = serializer.loads_typed((type_, data))["value"]
 
     _assert_same_value(restored, value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(complex(1, 2), id="complex"),
+        pytest.param(range(3), id="range"),
+        pytest.param(SlottedValue(1), id="slots"),
+    ],
+)
+def test_serializer_rejects_unsupported_values(value: Any) -> None:
+    serializer = JsonPlusRedisSerializer()
+
+    with pytest.raises(TypeError):
+        serializer.dumps_typed({"value": value})
 
 
 @pytest.mark.parametrize("value", ENUM_CASES.values(), ids=ENUM_CASES.keys())
