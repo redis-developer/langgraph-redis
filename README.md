@@ -28,9 +28,11 @@ The project consists of three main components:
 
 The project requires the following main Python dependencies:
 
-- `redis>=5.2.1`
-- `redisvl>=0.5.1`
-- `langgraph-checkpoint>=2.0.24`
+- `redis>=6.3.0`, excluding 8.0.0
+- `redisvl>=0.28.0`
+- `langgraph-checkpoint>=4.1.1`
+
+If you create a standalone Redis client with `protocol=3`, install `redisvl>=0.32.0`. Earlier releases hand the checkpoint savers and stores search results in a form they can't read, so they fail with `AttributeError`. Standalone clients that don't set `protocol` work with any supported redisvl release, including on redis-py 8, which uses RESP3 by default. Cluster clients that speak RESP3, which includes every cluster client on redis-py 8, can't run a store's `setup()` yet, because redisvl can't read the index information Redis returns to them.
 
 ### Redis Modules Requirements
 
