@@ -11,6 +11,8 @@ from redis.exceptions import RedisError
 from redisvl.redis.connection import RedisConnectionFactory
 from testcontainers.compose import DockerCompose
 
+from tests.resp3_test_utils import RESP3_CLIENTS
+
 VECTOR_TYPES = ["vector", "halfvec"]
 
 # Set this to pin the Compose project prefix. Left unset, every run gets a
@@ -135,6 +137,22 @@ def client(redis_url):
     conn = RedisConnectionFactory.get_redis_connection(redis_url)
     yield conn
     conn.close()
+
+
+@pytest.fixture(params=RESP3_CLIENTS)
+def resp3_client(request, redis_url):
+    """A sync Redis client for each setting in ``RESP3_CLIENTS``."""
+    client = SyncRedis.from_url(redis_url, **request.param)
+    yield client
+    client.close()
+
+
+@pytest.fixture(params=RESP3_CLIENTS)
+async def aresp3_client(request, redis_url):
+    """An async Redis client for each setting in ``RESP3_CLIENTS``."""
+    client = Redis.from_url(redis_url, **request.param)
+    yield client
+    await client.aclose()
 
 
 @pytest.fixture

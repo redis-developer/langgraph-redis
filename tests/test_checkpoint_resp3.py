@@ -8,13 +8,14 @@ them, every read that searches (``get_tuple`` without a checkpoint id,
 ``list``, pending writes, ``delete_thread``) raised ``AttributeError``.
 
 Each test runs ``RedisSaver``, ``ShallowRedisSaver``, ``AsyncRedisSaver`` and
-``AsyncShallowRedisSaver`` on every client setting in ``RESP3_CLIENTS``.
+``AsyncShallowRedisSaver`` on every client setting in ``RESP3_CLIENTS``, through
+the ``resp3_client`` and ``aresp3_client`` fixtures in ``conftest.py``.
 """
 
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, AsyncIterator, Iterator, TypedDict, Union
+from typing import Annotated, Any, TypedDict, Union
 
 import pytest
 from langchain_core.runnables import RunnableConfig
@@ -27,12 +28,10 @@ from langgraph.checkpoint.base import (
 from langgraph.graph import END, START, StateGraph
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
-from testcontainers.redis import RedisContainer
 
 from langgraph.checkpoint.redis import AsyncRedisSaver, RedisSaver
 from langgraph.checkpoint.redis.ashallow import AsyncShallowRedisSaver
 from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
-from tests.resp3_test_utils import RESP3_CLIENTS
 
 SYNC_SAVERS = [
     pytest.param(RedisSaver, id="full"),
@@ -45,54 +44,6 @@ ASYNC_SAVERS = [
 
 SyncSaver = Union[RedisSaver, ShallowRedisSaver]
 AsyncSaver = Union[AsyncRedisSaver, AsyncShallowRedisSaver]
-
-
-@pytest.fixture(scope="module")
-def resp3_checkpoint_redis_container() -> Iterator[RedisContainer]:
-    """A Redis 8 container of this module's own, named apart from the
-    session-scoped ``redis_container``/``redis_url`` fixtures so this module
-    never tears down the shared container."""
-    container = RedisContainer("redis:8")
-    container.start()
-    try:
-        yield container
-    finally:
-        container.stop()
-
-
-@pytest.fixture(scope="module")
-def resp3_checkpoint_redis_url(
-    resp3_checkpoint_redis_container: RedisContainer,
-) -> str:
-    host = resp3_checkpoint_redis_container.get_container_host_ip()
-    port = resp3_checkpoint_redis_container.get_exposed_port(6379)
-    return f"redis://{host}:{port}"
-
-
-@pytest.fixture(autouse=True)
-def _clean_redis(resp3_checkpoint_redis_url: str) -> Iterator[None]:
-    client = Redis.from_url(resp3_checkpoint_redis_url)
-    client.flushall()
-    yield
-    client.close()
-
-
-@pytest.fixture(params=RESP3_CLIENTS)
-def resp3_client(
-    request: pytest.FixtureRequest, resp3_checkpoint_redis_url: str
-) -> Iterator[Redis]:
-    client = Redis.from_url(resp3_checkpoint_redis_url, **request.param)
-    yield client
-    client.close()
-
-
-@pytest.fixture(params=RESP3_CLIENTS)
-async def aresp3_client(
-    request: pytest.FixtureRequest, resp3_checkpoint_redis_url: str
-) -> AsyncIterator[AsyncRedis]:
-    client = AsyncRedis.from_url(resp3_checkpoint_redis_url, **request.param)
-    yield client
-    await client.aclose()
 
 
 def _config(thread_id: str, checkpoint_ns: str = "") -> RunnableConfig:

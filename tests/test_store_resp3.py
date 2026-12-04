@@ -9,12 +9,13 @@ the sort-field backfill and every put, get, search, delete and list_namespaces
 failed after it. redisvl parses FT.SEARCH replies from 0.32.0; the store parses
 FT.AGGREGATE replies itself until a redisvl release does.
 
-Each test runs on every client setting in ``RESP3_CLIENTS``.
+Each test runs on every client setting in ``RESP3_CLIENTS``, through the
+``resp3_client`` and ``aresp3_client`` fixtures in ``conftest.py``.
 """
 
 from __future__ import annotations
 
-from typing import Any, AsyncIterator, Iterator
+from typing import Any
 
 import pytest
 from redis import Redis
@@ -22,60 +23,12 @@ from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.query import Query
 from redisvl.exceptions import RedisSearchError
 from redisvl.query import CountQuery
-from testcontainers.redis import RedisContainer
 
 import langgraph.store.redis as store_sync
 import langgraph.store.redis.aio as store_async
 import langgraph.store.redis.base as store_base
 from langgraph.store.redis import AsyncRedisStore, RedisStore
 from tests.embed_test_utils import CharacterEmbeddings
-from tests.resp3_test_utils import RESP3_CLIENTS
-
-
-@pytest.fixture(scope="module")
-def resp3_redis_container() -> Iterator[RedisContainer]:
-    """A Redis 8 container of this module's own, named apart from the
-    session-scoped ``redis_container``/``redis_url`` fixtures so this module
-    never tears down the shared container."""
-    container = RedisContainer("redis:8")
-    container.start()
-    try:
-        yield container
-    finally:
-        container.stop()
-
-
-@pytest.fixture(scope="module")
-def resp3_redis_url(resp3_redis_container: RedisContainer) -> str:
-    host = resp3_redis_container.get_container_host_ip()
-    port = resp3_redis_container.get_exposed_port(6379)
-    return f"redis://{host}:{port}"
-
-
-@pytest.fixture(autouse=True)
-def _clean_redis(resp3_redis_url: str) -> Iterator[None]:
-    client = Redis.from_url(resp3_redis_url)
-    client.flushall()
-    yield
-    client.close()
-
-
-@pytest.fixture(params=RESP3_CLIENTS)
-def resp3_client(
-    request: pytest.FixtureRequest, resp3_redis_url: str
-) -> Iterator[Redis]:
-    client = Redis.from_url(resp3_redis_url, **request.param)
-    yield client
-    client.close()
-
-
-@pytest.fixture(params=RESP3_CLIENTS)
-async def aresp3_client(
-    request: pytest.FixtureRequest, resp3_redis_url: str
-) -> AsyncIterator[AsyncRedis]:
-    client = AsyncRedis.from_url(resp3_redis_url, **request.param)
-    yield client
-    await client.aclose()
 
 
 def _vector_index_config() -> dict[str, Any]:
@@ -88,10 +41,10 @@ def _vector_index_config() -> dict[str, Any]:
     }
 
 
-def _strip_sort_field(resp3_redis_url: str) -> None:
+def _strip_sort_field(redis_url: str) -> None:
     """Remove the sort field from every store document, as documents written
     by releases before it existed lack it."""
-    client = Redis.from_url(resp3_redis_url)
+    client = Redis.from_url(redis_url)
     try:
         for key in client.scan_iter("store:*"):
             client.json().delete(key, f"$.{store_base.STORE_SORT_FIELD}")
@@ -99,9 +52,9 @@ def _strip_sort_field(resp3_redis_url: str) -> None:
         client.close()
 
 
-def _open_cursors(resp3_redis_url: str) -> int:
+def _open_cursors(redis_url: str) -> int:
     """Cursors still open on the store index, from FT.INFO's cursor_stats."""
-    client = Redis.from_url(resp3_redis_url, decode_responses=True)
+    client = Redis.from_url(redis_url, decode_responses=True)
     try:
         stats = client.ft("store").info()["cursor_stats"]
     finally:
@@ -200,17 +153,17 @@ def test_resp3_setup_put_get_search_list_and_delete(resp3_client: Redis) -> None
 
 
 def test_resp3_setup_backfills_documents_missing_the_sort_field(
-    resp3_client: Redis, resp3_redis_url: str
+    resp3_client: Redis, redis_url: str
 ) -> None:
     store = RedisStore(resp3_client)
     store.setup()
     for i in range(5):
         store.put(("ns", str(i)), "k", {"i": i})
-    _strip_sort_field(resp3_redis_url)
+    _strip_sort_field(redis_url)
 
     RedisStore(resp3_client).setup()
 
-    raw = Redis.from_url(resp3_redis_url, decode_responses=True)
+    raw = Redis.from_url(redis_url, decode_responses=True)
     try:
         keys = list(raw.scan_iter("store:*"))
         assert len(keys) == 5
@@ -225,7 +178,7 @@ def test_resp3_setup_backfills_documents_missing_the_sort_field(
 
 
 def test_resp3_filtered_search_reads_past_the_first_cursor_page(
-    resp3_client: Redis, resp3_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    resp3_client: Redis, redis_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Each cursor read returns offset + limit documents, here 3 of the 6, so
     # finding all three even items takes more than one read.
@@ -241,7 +194,7 @@ def test_resp3_filtered_search_reads_past_the_first_cursor_page(
     # Stopping early, with documents left to read, closes the cursor
     page = store.search(("items",), filter={"even": False}, offset=1, limit=1)
     assert len(page) == 1 and page[0].value["even"] is False
-    assert _open_cursors(resp3_redis_url) == 0
+    assert _open_cursors(redis_url) == 0
 
 
 def test_resp3_store_index_reads_scored_and_contentless_searches(
@@ -357,17 +310,17 @@ async def test_async_resp3_setup_put_get_search_list_and_delete(
 
 
 async def test_async_resp3_setup_backfills_documents_missing_the_sort_field(
-    aresp3_client: AsyncRedis, resp3_redis_url: str
+    aresp3_client: AsyncRedis, redis_url: str
 ) -> None:
     store = AsyncRedisStore(redis_client=aresp3_client)
     await store.setup()
     for i in range(5):
         await store.aput(("ns", str(i)), "k", {"i": i})
-    _strip_sort_field(resp3_redis_url)
+    _strip_sort_field(redis_url)
 
     await AsyncRedisStore(redis_client=aresp3_client).setup()
 
-    raw = Redis.from_url(resp3_redis_url, decode_responses=True)
+    raw = Redis.from_url(redis_url, decode_responses=True)
     try:
         keys = list(raw.scan_iter("store:*"))
         assert len(keys) == 5
@@ -382,7 +335,7 @@ async def test_async_resp3_setup_backfills_documents_missing_the_sort_field(
 
 
 async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
-    aresp3_client: AsyncRedis, resp3_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    aresp3_client: AsyncRedis, redis_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store_base, "FILTER_READ_SIZE", 1)
     store = AsyncRedisStore(redis_client=aresp3_client)
@@ -395,7 +348,7 @@ async def test_async_resp3_filtered_search_reads_past_the_first_cursor_page(
 
     page = await store.asearch(("items",), filter={"even": False}, offset=1, limit=1)
     assert len(page) == 1 and page[0].value["even"] is False
-    assert _open_cursors(resp3_redis_url) == 0
+    assert _open_cursors(redis_url) == 0
 
 
 async def test_async_filtered_search_skips_documents_that_expire_mid_query(
