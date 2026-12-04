@@ -110,6 +110,30 @@ component:
 This change is handled internally by the library's `JsonPlusRedisSerializer`.
 **No action is required** unless you implemented a custom serializer.
 
+The typed writer raises `TypeError` for values the upstream serializer cannot
+serialize, including `complex`, `range`, slots-only custom objects, NumPy
+scalars such as `numpy.float64`, and `fractions.Fraction`. Earlier versions
+could silently save some of these as incomplete constructor dictionaries.
+Before upgrading, check values written to checkpoints and the store, and
+convert unsupported values to representations your application can restore.
+For example, convert NumPy scalars to built-in Python values and store a
+fraction's numerator and denominator to preserve its exact value:
+
+```python
+from fractions import Fraction
+
+import numpy as np
+
+score = float(np.float64(1.5))
+
+ratio = Fraction(3, 7)
+saved_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+restored_ratio = Fraction(
+    saved_ratio["numerator"],
+    saved_ratio["denominator"],
+)
+```
+
 ### Blob Storage Format
 
 Checkpoint blobs are now stored as base64-encoded strings. This is transparent
