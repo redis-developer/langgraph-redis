@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, AsyncIterator, Iterable, Literal, Optional, Sequence, cast
 
@@ -23,8 +23,6 @@ from langgraph.store.base import (
     SearchOp,
     TTLConfig,
     ensure_embeddings,
-    get_text_at_path,
-    tokenize_path,
 )
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 from redis.asyncio import Redis as AsyncRedis
@@ -59,6 +57,7 @@ from langgraph.store.redis.base import (
     _indexing_done,
     _is_missing_index,
     _matches_filter,
+    _matching_prefix_docs,
     _namespace_to_text,
     _rebuild_lock_name,
     _row_to_item,
@@ -73,6 +72,15 @@ from .token_unescaper import TokenUnescaper
 
 _token_unescaper = TokenUnescaper()
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
+
+
+async def _asearch_cleanup_candidates(index: AsyncSearchIndex, query_text: str) -> Any:
+    """Return every cleanup candidate instead of Redis's default first 10."""
+    query = Query(query_text).return_field("prefix")
+    results = await index.search(query)
+    if results.total > len(results.docs):
+        results = await index.search(query.paging(0, results.total))
+    return results
 
 
 class AsyncRedisStore(
@@ -753,113 +761,42 @@ class AsyncRedisStore(
 
                     await pipeline.execute()
 
-    async def _aprepare_batch_PUT_queries(
-        self,
-        put_ops: Sequence[tuple[int, PutOp]],
-    ) -> tuple[
-        list[RedisDocument], Optional[tuple[str, list[tuple[str, str, str, str]]]]
-    ]:
-        """Prepare queries - no Redis operations in async version."""
-        # Last-write wins
-        dedupped_ops: dict[tuple[tuple[str, ...], str], PutOp] = {}
-        for _, op in put_ops:
-            dedupped_ops[(op.namespace, op.key)] = op
-
-        inserts: list[PutOp] = []
-        deletes: list[PutOp] = []
-        for op in dedupped_ops.values():
-            if op.value is None:
-                deletes.append(op)
-            else:
-                inserts.append(op)
-
-        operations: list[RedisDocument] = []
-        embedding_request = None
-        to_embed: list[tuple[str, str, str, str]] = []
-
-        if deletes:
-            # Delete matching documents
-            for op in deletes:
-                prefix = _namespace_to_text(op.namespace)
-                query = f"(@prefix:{prefix} @key:{{{_tag_escaper.escape(op.key)}}})"
-                results = await self.store_index.search(query)
-                for doc in results.docs:
-                    await self._redis.delete(doc.id)
-
-        # Handle inserts
-        if inserts:
-            for op in inserts:
-                now = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
-
-                # Handle TTL
-                ttl_minutes = None
-                expires_at = None
-                if op.ttl is not None:
-                    ttl_minutes = op.ttl
-                    expires_at = int(
-                        (
-                            datetime.now(timezone.utc) + timedelta(minutes=op.ttl)
-                        ).timestamp()
-                    )
-
-                doc = RedisDocument(
-                    prefix=_namespace_to_text(op.namespace),
-                    key=op.key,
-                    value=self._serialize_value(op.value),
-                    created_at=now,
-                    updated_at=now,
-                    ttl_minutes=ttl_minutes,
-                    expires_at=expires_at,
-                )
-                operations.append(doc)
-
-                if self.index_config and op.index is not False:
-                    paths = (
-                        self.index_config["__tokenized_fields"]
-                        if op.index is None
-                        else [(ix, tokenize_path(ix)) for ix in op.index]
-                    )
-
-                    for path, tokenized_path in paths:
-                        texts = get_text_at_path(op.value, tokenized_path)
-                        for text in texts:
-                            to_embed.append(
-                                (_namespace_to_text(op.namespace), op.key, path, text)
-                            )
-
-            if to_embed:
-                embedding_request = ("", to_embed)
-
-        return operations, embedding_request
-
     async def _batch_put_ops(
         self,
         put_ops: Sequence[tuple[int, PutOp]],
     ) -> None:
         """Execute PUT operations in batch asynchronously."""
-        operations, embedding_request = await self._aprepare_batch_PUT_queries(put_ops)
+        operations, embedding_request = self._prepare_batch_PUT_queries(put_ops)
 
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
             query = f"@prefix:{namespace} @key:{{{_tag_escaper.escape(op.key)}}}"
-            results = await self.store_index.search(query)
+            results = await _asearch_cleanup_candidates(self.store_index, query)
 
             if self.cluster_mode:
-                for doc in results.docs:
+                for doc in _matching_prefix_docs(results.docs, namespace):
                     await self._redis.delete(doc.id)
                 if self.index_config:
-                    vector_results = await self.vector_index.search(query)
-                    for doc_vec in vector_results.docs:
+                    vector_results = await _asearch_cleanup_candidates(
+                        self.vector_index, query
+                    )
+                    for doc_vec in _matching_prefix_docs(
+                        vector_results.docs, namespace
+                    ):
                         await self._redis.delete(doc_vec.id)
             else:
                 pipeline = self._redis.pipeline(transaction=True)
-                for doc in results.docs:
+                for doc in _matching_prefix_docs(results.docs, namespace):
                     pipeline.delete(doc.id)
 
                 if self.index_config:
-                    vector_results = await self.vector_index.search(query)
-                    for doc_vec in vector_results.docs:
+                    vector_results = await _asearch_cleanup_candidates(
+                        self.vector_index, query
+                    )
+                    for doc_vec in _matching_prefix_docs(
+                        vector_results.docs, namespace
+                    ):
                         pipeline.delete(doc_vec.id)
 
                 if (
