@@ -72,20 +72,6 @@ filterwarnings = [
     "ignore:get_async_redis_connection will become async:DeprecationWarning:redisvl.redis.connection",
 ]
 
-[tool.poetry.scripts]
-format = "scripts:format"
-check-format = "scripts:check_format"
-sort-imports = "scripts:sort_imports"
-check-sort-imports = "scripts:check_sort_imports"
-check-lint = "scripts:check_lint"
-check-mypy = "scripts:check_mypy"
-test = "scripts:test"
-test-verbose = "scripts:test_verbose"
-test-coverage = "scripts:test_coverage"
-coverage-report = "scripts:coverage_report"
-coverage-html = "scripts:coverage_html"
-find-dead-code = "scripts:find_dead_code"
-
 [build-system]
 requires = ["poetry-core>=1.0.0"]
 build-backend = "poetry.core.masonry.api"

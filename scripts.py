@@ -1,3 +1,11 @@
+"""Development commands for this repository.
+
+Run them from the repository root, for example ``poetry run python scripts.py
+test-verbose -k ttl``. They are not installed with the package: the module is
+not part of the wheel, so console scripts pointing here would only put broken
+``test``, ``format`` and other executables on users' PATH.
+"""
+
 import subprocess
 import sys
 
@@ -95,3 +103,32 @@ def find_dead_code():
 
     # Don't fail the build for dead code detection, just report
     return result.returncode
+
+
+COMMANDS = {
+    "format": format,
+    "check-format": check_format,
+    "sort-imports": sort_imports,
+    "check-sort-imports": check_sort_imports,
+    "check-lint": check_lint,
+    "check-mypy": check_mypy,
+    "test": test,
+    "test-verbose": test_verbose,
+    "test-coverage": test_coverage,
+    "coverage-report": coverage_report,
+    "coverage-html": coverage_html,
+    "find-dead-code": find_dead_code,
+}
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(f"usage: python scripts.py {{{','.join(COMMANDS)}}} [args...]")
+    command = COMMANDS[sys.argv[1]]
+    # The test commands pass sys.argv[1:] on to pytest, so drop the command name.
+    del sys.argv[1]
+    sys.exit(command())
+
+
+if __name__ == "__main__":
+    main()
