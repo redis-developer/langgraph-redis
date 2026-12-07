@@ -39,7 +39,9 @@ from langgraph.store.base import (
 )
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
-from redis.commands.search.aggregation import AggregateRequest
+from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
+from redis.cluster import RedisCluster
+from redis.commands.search.aggregation import AggregateRequest, Cursor
 from redis.commands.search.query import Query
 from redis.exceptions import ResponseError
 from redisvl.index import SearchIndex
@@ -186,11 +188,23 @@ def _filtered_search_request(
     )
 
 
+def _namespace_cursor_command(
+    index_name: str, request: AggregateRequest | Cursor, *, delete: bool = False
+) -> list[Any]:
+    """Build the cursor commands whose cluster destination must be explicit."""
+    if isinstance(request, Cursor):
+        return ["FT.CURSOR", "DEL" if delete else "READ", index_name, request.cid]
+    return ["FT.AGGREGATE", index_name, *request.build_args()]
+
+
 def _namespace_cursor_page(result: Any) -> tuple[list[dict[str, Any]], int]:
     """Normalize namespace cursor replies from RESP2 and RESP3."""
     if isinstance(result, (list, tuple)):
         reply, cursor_id = convert_bytes(result)
-        rows = [row["extra_attributes"] for row in reply["results"]]
+        if isinstance(reply, dict):
+            rows = [row["extra_attributes"] for row in reply["results"]]
+        else:
+            rows = [make_dict(row) for row in reply[1:]]
     else:
         cursor_id = result.cursor.cid if result.cursor else 0
         rows = [make_dict(convert_bytes(row)) for row in result.rows]
@@ -939,6 +953,12 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
         # Legacy format: value is stored as-is (plain JSON-serializable data)
         # Return as-is for backward compatibility
         return value
+
+    def _namespace_cursor_node(self) -> Any:
+        """Capture the serving node once for the complete cursor lifecycle."""
+        if isinstance(self._redis, (RedisCluster, AsyncRedisCluster)):
+            return self._redis.get_default_node()
+        return None
 
     @staticmethod
     def _index_has_field(info: Dict[str, Any], name: str) -> bool:

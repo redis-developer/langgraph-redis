@@ -36,9 +36,9 @@ from langgraph.store.base import (
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
-from redis.commands.search.aggregation import Cursor
+from redis.commands.search.aggregation import AggregateRequest, Cursor
 from redis.commands.search.query import Query
-from redis.exceptions import RedisError, ResponseError
+from redis.exceptions import RedisClusterException, RedisError, ResponseError
 from redisvl.exceptions import RedisSearchError
 from redisvl.index import AsyncSearchIndex
 from redisvl.query import FilterQuery, VectorQuery
@@ -73,6 +73,7 @@ from langgraph.store.redis.base import (
     _matches_namespace_conditions,
     _matching_prefix_docs,
     _namespace_backfill_pattern,
+    _namespace_cursor_command,
     _namespace_cursor_page,
     _namespace_to_text,
     _namespace_values,
@@ -723,6 +724,17 @@ class AsyncRedisStore(
             self.abatch(ops), asyncio.get_event_loop()
         ).result()
 
+    async def _execute_namespace_cursor(
+        self, request: AggregateRequest | Cursor, node: Any, *, delete: bool = False
+    ) -> Any:
+        if node is None and not delete:
+            return await self.store_index.aggregate(request)
+        command = _namespace_cursor_command(
+            self.store_index.name, request, delete=delete
+        )
+        routing = {"target_nodes": node} if node is not None else {}
+        return await self._redis.execute_command(*command, **routing)
+
     async def _search_all(
         self, query: FilterQuery, *, use_cursor: bool = False
     ) -> AsyncIterator[dict[str, Any]]:
@@ -747,23 +759,26 @@ class AsyncRedisStore(
             request = _filtered_search_request(
                 str(query.filter), 0, STORE_SEARCH_PAGE_SIZE, load_fields=("@prefix",)
             ).dialect(2)
+            node = self._namespace_cursor_node()
             cursor_id = 0
             try:
-                result = await self.store_index.aggregate(request)
+                result = await self._execute_namespace_cursor(request, node)
                 while True:
                     rows, cursor_id = _namespace_cursor_page(result)
                     for row in rows:
                         yield row
                     if not cursor_id:
                         return
-                    result = await self.store_index.aggregate(Cursor(cursor_id))
+                    result = await self._execute_namespace_cursor(
+                        Cursor(cursor_id), node
+                    )
             finally:
                 if cursor_id:
                     try:
-                        await self._redis.execute_command(
-                            "FT.CURSOR", "DEL", self.store_index.name, cursor_id
+                        await self._execute_namespace_cursor(
+                            Cursor(cursor_id), node, delete=True
                         )
-                    except RedisError:
+                    except (RedisError, RedisClusterException):
                         pass  # Preserve the original error; Redis also expires idle cursors.
         query.sort_by(STORE_SORT_FIELD)
         async for page in self.store_index.paginate(
