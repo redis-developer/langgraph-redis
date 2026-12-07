@@ -7,7 +7,20 @@ import time
 from abc import abstractmethod
 from collections.abc import Mapping
 from functools import partial
-from typing import Any, Dict, Generic, List, Optional, Sequence, Tuple, Union, cast
+from operator import index
+from typing import (
+    AbstractSet,
+    Any,
+    Dict,
+    Generic,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import orjson
 from langchain_core.runnables import RunnableConfig
@@ -20,10 +33,14 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.types import ChannelProtocol
+from redis.commands.search.result import Result
+from redis.exceptions import ResponseError
 from redisvl.query import FilterQuery
-from redisvl.query.filter import Tag
+from redisvl.query.filter import FilterExpression, Tag
 
 from langgraph.checkpoint.redis.util import (
+    from_storage_safe_id,
+    from_storage_safe_str,
     safely_decode,
     to_storage_safe_id,
     to_storage_safe_str,
@@ -43,11 +60,29 @@ REDIS_KEY_SEPARATOR = ":"
 CHECKPOINT_PREFIX = "checkpoint"
 CHECKPOINT_WRITE_PREFIX = "checkpoint_write"
 
+
+class _PruneCheckpoint(NamedTuple):
+    channel_names: set[str]
+    parent_checkpoint_id: str
+    delta_channels: set[str]
+    # Channels with a version at this checkpoint; None when it cannot be read.
+    versioned_channels: Optional[set[str]] = None
+
+
+def _first_jsonpath_value(reply: Optional[Sequence[Any]]) -> Any:
+    """Unwrap a JSONPath match, preserving empty values; None means no value."""
+    return reply[0] if reply else None
+
+
 # Bounded retry for best-effort TTL operations. A single transient failure
 # (e.g. a MOVED error from a Redis Enterprise proxy) must not permanently
 # leave a RediSearch-indexed key without a TTL, since that key would then
 # never expire and never leave the search index.
 _TTL_RETRY_ATTEMPTS = 3
+
+# Largest number of checkpoint summaries one prune read pipeline fetches. Batches
+# start at one and double, so short walks stay cheap and long ones need few trips.
+_PRUNE_READ_BATCH_LIMIT = 128
 _TTL_RETRY_BASE_DELAY_SECONDS = 0.05
 
 
@@ -953,6 +988,315 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
             "task_id": task_id,
             "idx": idx,
         }
+
+    @staticmethod
+    def _partition_prune_candidates(
+        checkpoint_docs: Sequence[Any], keep_last: int
+    ) -> Tuple[List[Any], List[Any], set[str]]:
+        """Split checkpoint documents into retained and eviction candidates."""
+        by_ns: Dict[str, List[Any]] = {}
+        for doc in checkpoint_docs:
+            namespace = getattr(doc, "checkpoint_ns", "")
+            by_ns.setdefault(namespace, []).append(doc)
+
+        retained: List[Any] = []
+        eviction_candidates: List[Any] = []
+        fully_evicted_ns: set[str] = set()
+        for namespace, namespace_docs in by_ns.items():
+            sorted_docs = sorted(
+                namespace_docs,
+                key=lambda doc: getattr(doc, "checkpoint_id", ""),
+                reverse=True,
+            )
+            retained.extend(sorted_docs[:keep_last])
+            namespace_candidates = sorted_docs[keep_last:]
+            eviction_candidates.extend(namespace_candidates)
+            if len(namespace_candidates) == len(namespace_docs):
+                fully_evicted_ns.add(namespace)
+
+        return retained, eviction_candidates, fully_evicted_ns
+
+    @staticmethod
+    def _prune_checkpoint_query(
+        storage_safe_thread_id: str, max_results: int
+    ) -> FilterQuery:
+        """Search a thread's checkpoints across namespaces, with their parents."""
+        return BaseRedisSaver._make_prune_query(
+            Tag("thread_id") == storage_safe_thread_id,
+            ["checkpoint_ns", "checkpoint_id", "parent_checkpoint_id"],
+            max_results,
+        )
+
+    @staticmethod
+    def _prune_parent_config(config: RunnableConfig, parent_id: str) -> RunnableConfig:
+        """Build the lookup config of ``config``'s parent checkpoint."""
+        return {"configurable": {**config["configurable"], "checkpoint_id": parent_id}}
+
+    @staticmethod
+    def _prune_config_for_doc(thread_id: str, doc: Any) -> RunnableConfig:
+        """Build a checkpoint lookup config from a search document."""
+        return {
+            "configurable": {
+                "thread_id": thread_id,
+                "checkpoint_ns": from_storage_safe_str(
+                    getattr(doc, "checkpoint_ns", "")
+                ),
+                "checkpoint_id": from_storage_safe_id(
+                    getattr(doc, "checkpoint_id", "")
+                ),
+            }
+        }
+
+    @staticmethod
+    def _prune_checkpoint_identity(config: RunnableConfig) -> Tuple[str, str]:
+        """Identify a checkpoint within the current thread's pruning operation."""
+        configurable = config["configurable"]
+        return (
+            to_storage_safe_str(configurable.get("checkpoint_ns", "")),
+            to_storage_safe_id(configurable["checkpoint_id"]),
+        )
+
+    @staticmethod
+    def _parse_prune_checkpoint(results: Sequence[Any]) -> Optional[_PruneCheckpoint]:
+        """Parse field-only JSONPath replies without reviving any channel values."""
+        channel_names_reply, parent_id_reply, metadata_reply, versions_reply = results
+        # OBJKEYS errors on a missing key, while GET returns None. Handle that
+        # pair as an expired checkpoint, but propagate other command errors.
+        for reply in results:
+            if isinstance(reply, ResponseError):
+                if reply is channel_names_reply and parent_id_reply is None:
+                    continue
+                raise reply
+        # A None command reply means the key expired, possibly between commands.
+        # The later field reads may expire as well.
+        if parent_id_reply is None or metadata_reply is None or versions_reply is None:
+            return None
+
+        channel_names = _first_jsonpath_value(channel_names_reply)
+        # An empty channel map is valid; a missing or non-object map is not.
+        if channel_names is None:
+            return None
+        parent_id = _first_jsonpath_value(parent_id_reply) or ""
+        metadata: Any = _first_jsonpath_value(metadata_reply) or {}
+        # Metadata is stored as a JSON-encoded string, not a RedisJSON object.
+        if isinstance(metadata, (str, bytes)):
+            metadata = orjson.loads(metadata)
+        counters = metadata.get("counters_since_delta_snapshot")
+        versions = _first_jsonpath_value(versions_reply)
+        return _PruneCheckpoint(
+            channel_names={safely_decode(name) for name in channel_names},
+            parent_checkpoint_id=from_storage_safe_id(safely_decode(parent_id)),
+            delta_channels=set(counters) if isinstance(counters, dict) else set(),
+            # An unreadable version map must not release any history.
+            versioned_channels=(
+                {safely_decode(name) for name in versions}
+                if isinstance(versions, dict)
+                else None
+            ),
+        )
+
+    @classmethod
+    def _parse_prune_checkpoints(
+        cls, configs: Sequence[RunnableConfig], results: Sequence[Any]
+    ) -> Dict[Tuple[str, str], Optional[_PruneCheckpoint]]:
+        """Split one pipeline's replies into a summary per queued checkpoint."""
+        width = len(results) // len(configs)
+        return {
+            cls._prune_checkpoint_identity(config): cls._parse_prune_checkpoint(
+                results[index * width : (index + 1) * width]
+            )
+            for index, config in enumerate(configs)
+        }
+
+    @classmethod
+    def _prune_parent_map(
+        cls, thread_id: str, docs: Sequence[Any]
+    ) -> Dict[Tuple[str, str], RunnableConfig]:
+        """Map each searched checkpoint to its parent, when the search found it."""
+        searched: Dict[Tuple[str, str], Tuple[RunnableConfig, str]] = {}
+        for doc in docs:
+            config = cls._prune_config_for_doc(thread_id, doc)
+            parent_id = from_storage_safe_id(getattr(doc, "parent_checkpoint_id", ""))
+            searched[cls._prune_checkpoint_identity(config)] = (config, parent_id)
+
+        parents: Dict[Tuple[str, str], RunnableConfig] = {}
+        for identity, (config, parent_id) in searched.items():
+            if not parent_id:
+                continue
+            parent_identity = cls._prune_checkpoint_identity(
+                cls._prune_parent_config(config, parent_id)
+            )
+            if parent_identity in searched:
+                parents[identity] = searched[parent_identity][0]
+        return parents
+
+    @classmethod
+    def _prune_read_batch(
+        cls,
+        config: RunnableConfig,
+        parents: Dict[Tuple[str, str], RunnableConfig],
+        cache: AbstractSet[Tuple[str, str]],
+        size: int,
+    ) -> Tuple[List[RunnableConfig], int]:
+        """Batch ``config`` with uncached searched ancestors; return the next size.
+
+        Only ancestors the prune search returned are prefetched. A parent it did
+        not return is read on demand when the walk reaches it.
+        """
+        batch = [config]
+        identity = cls._prune_checkpoint_identity(config)
+        batched = {identity}
+        while len(batch) < size:
+            parent = parents.get(identity)
+            if parent is None:
+                break
+            identity = cls._prune_checkpoint_identity(parent)
+            # Stop at a cycle in stored ancestry; the walk itself reports it.
+            if identity in batched or identity in cache:
+                break
+            batch.append(parent)
+            batched.add(identity)
+        return batch, min(2 * size, _PRUNE_READ_BATCH_LIMIT)
+
+    def _queue_prune_checkpoint_read(
+        self, pipeline: Any, config: RunnableConfig
+    ) -> None:
+        """Queue only the fields needed by pruning; never refresh their TTLs."""
+        configurable = config["configurable"]
+        key = self._make_redis_checkpoint_key(
+            configurable["thread_id"],
+            configurable.get("checkpoint_ns", ""),
+            configurable["checkpoint_id"],
+        )
+        pipeline.json().objkeys(key, "$.checkpoint.channel_values")
+        pipeline.json().get(key, "$.parent_checkpoint_id")
+        pipeline.json().get(key, "$.metadata")
+        pipeline.json().get(key, "$.checkpoint.channel_versions")
+
+    @classmethod
+    def _advance_delta_prune_dependencies(
+        cls,
+        config: RunnableConfig,
+        checkpoint: _PruneCheckpoint,
+        remaining: Optional[set[str]],
+    ) -> Tuple[set[str], Optional[RunnableConfig]]:
+        """Preserve dependencies of this checkpoint and its retained descendants."""
+        unresolved = set(remaining or ())
+        # A checkpoint kept as reconstruction support is still exposed by list()
+        # and can be resumed. Its other channels must remain reconstructible too.
+        unresolved.update(checkpoint.delta_channels)
+        unresolved.difference_update(checkpoint.channel_names)
+        # A channel without a version here was never written at or before this
+        # checkpoint, so no older ancestor holds its writes. LangGraph skips such
+        # channels when replaying. Its first write, if any, is on this checkpoint,
+        # which the caller protects before following the parent.
+        if checkpoint.versioned_channels is not None:
+            unresolved.intersection_update(checkpoint.versioned_channels)
+        parent_config: Optional[RunnableConfig] = None
+        if unresolved and checkpoint.parent_checkpoint_id:
+            parent_config = cls._prune_parent_config(
+                config, checkpoint.parent_checkpoint_id
+            )
+        return unresolved, parent_config
+
+    @staticmethod
+    def _finalize_prune_candidates(
+        eviction_candidates: Sequence[Any],
+        fully_evicted_ns: set[str],
+        protected: AbstractSet[Tuple[str, str]],
+    ) -> Tuple[List[Any], set[str]]:
+        """Remove protected DeltaChannel history from the eviction plan."""
+        to_evict = [
+            doc
+            for doc in eviction_candidates
+            if (
+                getattr(doc, "checkpoint_ns", ""),
+                getattr(doc, "checkpoint_id", ""),
+            )
+            not in protected
+        ]
+        protected_namespaces = {namespace for namespace, _ in protected}
+        return to_evict, fully_evicted_ns - protected_namespaces
+
+    @staticmethod
+    def _resolve_prune_keep_last(
+        thread_ids: Sequence[str], strategy: str, keep_last: Optional[int]
+    ) -> int:
+        """Validate shared pruning arguments and resolve the retention count."""
+        if strategy not in ("keep_latest", "delete"):
+            raise ValueError(
+                f"strategy must be 'keep_latest' or 'delete', got {strategy!r}"
+            )
+        if isinstance(thread_ids, (str, bytes, bytearray)):
+            raise ValueError(
+                "``thread_ids`` must be a sequence of thread IDs, e.g. [thread_id]"
+            )
+        if not thread_ids:
+            raise ValueError("``thread_ids`` must be a non-empty sequence")
+        if keep_last is None:
+            return 0 if strategy == "delete" else 1
+        try:
+            keep_last = index(keep_last)
+        except TypeError as exc:
+            raise ValueError(
+                f"``keep_last`` must be an integer, got {keep_last!r}"
+            ) from exc
+        if keep_last < 0:
+            raise ValueError(f"``keep_last`` must be >= 0, got {keep_last}")
+        return keep_last
+
+    @staticmethod
+    def _validate_prune_search_result(
+        result: Result, *, thread_id: str, max_results: int
+    ) -> None:
+        """Reject partial search results before deleting any keys for this thread."""
+        returned = len(result.docs)
+        if result.total > returned:
+            raise ValueError(
+                f"Cannot safely prune thread {thread_id!r}: "
+                f"search returned {returned} of {result.total} records "
+                f"(max_results={max_results}). Increase max_results and retry."
+            )
+
+    @staticmethod
+    def _make_prune_query(
+        filter_expression: FilterExpression,
+        return_fields: List[str],
+        max_results: int,
+    ) -> FilterQuery:
+        """Build a prune search that runs without a query timeout.
+
+        Under Search's default ON_TIMEOUT=RETURN policy, a timed-out search
+        returns a partial set whose total equals its returned count, so
+        ``_validate_prune_search_result`` cannot detect it. ``TIMEOUT 0``
+        disables the query timeout for this search only, without reading or
+        changing deployment-wide configuration (FT.CONFIG is not available on
+        Redis Cloud or Redis Software). Redis 8.10+ still caps it when
+        ``search-workers`` is 0; see the pruning docs for that limitation.
+        """
+        query = FilterQuery(
+            filter_expression=filter_expression,
+            return_fields=return_fields,
+            num_results=max_results,
+        )
+        query.timeout(0)
+        return query
+
+    @staticmethod
+    def _make_prune_writes_query(
+        storage_safe_thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+        max_results: int,
+    ) -> FilterQuery:
+        """Find the writes of one checkpoint, scoped to its full identity."""
+        return BaseRedisSaver._make_prune_query(
+            (Tag("thread_id") == storage_safe_thread_id)
+            & (Tag("checkpoint_ns") == checkpoint_ns)
+            & (Tag("checkpoint_id") == checkpoint_id),
+            ["checkpoint_ns", "checkpoint_id", "task_id", "idx"],
+            max_results,
+        )
 
     def _make_redis_checkpoint_key(
         self, thread_id: str, checkpoint_ns: str, checkpoint_id: str

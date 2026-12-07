@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import (
@@ -45,6 +44,7 @@ from langgraph.checkpoint.redis.base import (
     CHECKPOINT_WRITE_PREFIX,
     REDIS_KEY_SEPARATOR,
     BaseRedisSaver,
+    _PruneCheckpoint,
     aexpire_with_retry,
     apersist_with_retry,
 )
@@ -2043,6 +2043,17 @@ class AsyncRedisSaver(
                 pipeline.delete(key)
             await pipeline.execute()
 
+    async def _aread_prune_checkpoints(
+        self, configs: Sequence[RunnableConfig]
+    ) -> Dict[Tuple[str, str], Optional[_PruneCheckpoint]]:
+        """Read pruning dependencies in one pipeline, without values or TTL refresh."""
+        async with self._redis.pipeline(transaction=False) as pipeline:
+            for config in configs:
+                self._queue_prune_checkpoint_read(pipeline, config)
+            return self._parse_prune_checkpoints(
+                configs, await pipeline.execute(raise_on_error=False)
+            )
+
     async def aprune(
         self,
         thread_ids: Sequence[str],
@@ -2055,7 +2066,20 @@ class AsyncRedisSaver(
 
         Retains the most-recent checkpoints **per checkpoint namespace** and
         removes the rest, along with their associated write keys and
-        key-registry sorted sets.
+        key-registry sorted sets.  Ancestors needed to reconstruct every retained
+        checkpoint are also kept, including dependencies of checkpoints retained
+        as support for a ``DeltaChannel``. With staggered channel snapshots, this
+        may retain the entire checkpoint chain.
+        Pruning does not refresh TTLs, even when ``refresh_on_read`` is enabled.
+        A cycle in required ancestry raises ``ValueError`` before any keys for
+        that thread are deleted.
+
+        Prune only inactive threads. Prune deletes only what its searches
+        return and needs no configuration access. Searches run without a query
+        timeout (``TIMEOUT 0``); under ``ON_TIMEOUT=FAIL`` a search that still
+        times out raises before any keys for that thread are deleted. Redis
+        8.10+ caps even ``TIMEOUT 0`` when ``search-workers`` is 0, and a search
+        cut short by that cap returns a partial result that prune cannot detect.
 
         Each namespace (root ``""`` and any subgraph namespaces) is treated as
         an independent checkpoint chain.  Channel values are stored inline
@@ -2063,28 +2087,28 @@ class AsyncRedisSaver(
         when the checkpoint document is deleted.
 
         Args:
-            thread_ids: Thread IDs whose old checkpoints should be pruned.
+            thread_ids: Non-empty sequence of thread IDs to prune.
             strategy: Pruning strategy.  ``"keep_latest"`` retains only the
                 most recent checkpoint per namespace (default).  ``"delete"``
                 removes all checkpoints for the thread.
-            keep_last: Optional override — number of recent checkpoints to
+            keep_last: Optional integer override — number of recent checkpoints to
                 retain per namespace.  When provided, takes precedence over
                 ``strategy``.  Use ``keep_last=0`` to remove all checkpoints.
-            max_results: Maximum number of checkpoints fetched from the index
-                per thread in a single query.  Defaults to 10 000.
-        """
-        # Resolve keep_last from strategy if not explicitly provided
-        if keep_last is None:
-            if strategy == "delete":
-                keep_last = 0
-            else:
-                keep_last = 1
+                This is not a strict storage cap: DeltaChannel dependencies may
+                cause more checkpoints to remain, including the entire chain.
+            max_results: Maximum results per checkpoint or write-cleanup search.
+                Defaults to 10 000. Must cover all checkpoints across the thread's
+                namespaces and all writes for each checkpoint being deleted.
+                It does not limit dependency-walk reads.
 
-        # Validate inputs
-        if not thread_ids:
-            raise ValueError("``thread_ids`` must be a non-empty sequence")
-        if keep_last < 0:
-            raise ValueError(f"``keep_last`` must be >= 0, got {keep_last}")
+        Raises:
+            ValueError: If ``thread_ids`` is a bare string or empty, ``keep_last``
+                is not a non-negative integer, or ``strategy`` is not
+                ``"keep_latest"`` or ``"delete"`` (even with ``keep_last``).
+                If a search is truncated by ``max_results``, raises before
+                deleting any keys for the affected thread.
+        """
+        keep_last = self._resolve_prune_keep_last(thread_ids, strategy, keep_last)
         if max_results < 1:
             raise ValueError(f"``max_results`` must be >= 1, got {max_results}")
 
@@ -2092,39 +2116,76 @@ class AsyncRedisSaver(
             storage_safe_thread_id = to_storage_safe_id(thread_id)
 
             # Fetch all checkpoints for this thread across all namespaces
-            checkpoint_query = FilterQuery(
-                filter_expression=Tag("thread_id") == storage_safe_thread_id,
-                return_fields=["checkpoint_ns", "checkpoint_id"],
-                num_results=max_results,
+            checkpoint_results = await self.checkpoints_index.search(
+                self._prune_checkpoint_query(storage_safe_thread_id, max_results)
             )
-            checkpoint_results = await self.checkpoints_index.search(checkpoint_query)
+            self._validate_prune_search_result(
+                checkpoint_results,
+                thread_id=thread_id,
+                max_results=max_results,
+            )
 
             if not checkpoint_results.docs:
                 continue
-
-            # Group by namespace — each namespace is an independent checkpoint chain
-            # (root graph vs. subgraph checkpoints must be evicted independently).
-            by_ns: Dict[str, list] = defaultdict(list)
-            for doc in checkpoint_results.docs:
-                ns = getattr(doc, "checkpoint_ns", "")
-                by_ns[ns].append(doc)
 
             # Within each namespace sort newest-first (ULIDs are lex time-ordered)
             # and collect checkpoints that fall outside the keep_last window.
             # Track namespaces where every checkpoint is evicted so we can clean
             # up the checkpoint_latest:{thread}:{ns} pointer key too
-            to_evict = []
-            fully_evicted_ns: set = set()
-            for ns, ns_docs in by_ns.items():
-                ns_sorted = sorted(
-                    ns_docs,
-                    key=lambda d: getattr(d, "checkpoint_id", ""),
-                    reverse=True,
-                )
-                ns_evicted = ns_sorted[keep_last:]
-                to_evict.extend(ns_evicted)
-                if len(ns_evicted) == len(ns_docs):  # nothing left in this namespace
-                    fully_evicted_ns.add(ns)
+            retained, eviction_candidates, fully_evicted_ns = (
+                self._partition_prune_candidates(checkpoint_results.docs, keep_last)
+            )
+
+            if not eviction_candidates:
+                continue
+
+            # Preserve dependencies of every checkpoint kept along the parent path,
+            # so support ancestors also remain safe to list and resume. Stop only
+            # when stored values resolve all dependencies accumulated on that path.
+            retained_configs = [
+                self._prune_config_for_doc(thread_id, doc) for doc in retained
+            ]
+            # Fetch each summary once per thread, batched along the searched parent
+            # chain. Every visited checkpoint needs metadata to protect its own
+            # channels as well as its descendants'.
+            parents = self._prune_parent_map(thread_id, checkpoint_results.docs)
+            checkpoint_cache: Dict[Tuple[str, str], Optional[_PruneCheckpoint]] = {}
+            batch_size = 1
+            # Channels carried into each protected checkpoint. A later walk that
+            # arrives needing no more than that would protect nothing new.
+            covered: Dict[Tuple[str, str], frozenset[str]] = {}
+            for config in retained_configs:
+                remaining: set[str] = set()
+                visited: set[Tuple[str, str]] = set()
+                while config is not None:
+                    identity = self._prune_checkpoint_identity(config)
+                    if identity in visited:
+                        raise ValueError(
+                            f"Cyclic checkpoint ancestry for thread {thread_id!r} at {identity!r}"
+                        )
+                    visited.add(identity)
+                    seen = covered.get(identity, frozenset())
+                    if identity in covered and remaining <= seen:
+                        break
+                    if identity not in checkpoint_cache:
+                        batch, batch_size = self._prune_read_batch(
+                            config, parents, checkpoint_cache.keys(), batch_size
+                        )
+                        checkpoint_cache.update(
+                            await self._aread_prune_checkpoints(batch)
+                        )
+                    checkpoint = checkpoint_cache[identity]
+                    if checkpoint is None:
+                        break
+                    remaining |= seen
+                    covered[identity] = frozenset(remaining)
+                    remaining, config = self._advance_delta_prune_dependencies(
+                        config, checkpoint, remaining
+                    )
+
+            to_evict, fully_evicted_ns = self._finalize_prune_candidates(
+                eviction_candidates, fully_evicted_ns, covered.keys()
+            )
 
             if not to_evict:
                 continue
@@ -2142,15 +2203,15 @@ class AsyncRedisSaver(
                 )
 
                 # Evict all write documents for this checkpoint
-                writes_query = FilterQuery(
-                    filter_expression=(
-                        (Tag("thread_id") == storage_safe_thread_id)
-                        & (Tag("checkpoint_id") == checkpoint_id)
-                    ),
-                    return_fields=["checkpoint_ns", "checkpoint_id", "task_id", "idx"],
-                    num_results=max_results,
+                writes_query = self._make_prune_writes_query(
+                    storage_safe_thread_id, checkpoint_ns, checkpoint_id, max_results
                 )
                 writes_results = await self.checkpoint_writes_index.search(writes_query)
+                self._validate_prune_search_result(
+                    writes_results,
+                    thread_id=thread_id,
+                    max_results=max_results,
+                )
                 for wdoc in writes_results.docs:
                     keys_to_delete.append(
                         self._make_redis_checkpoint_writes_key(
