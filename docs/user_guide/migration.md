@@ -41,8 +41,10 @@ The key version changes:
 | `redisvl` | `>=0.28.0` | `>=0.32.0` |
 | `python` | `>=3.10` | `>=3.11` |
 
-`redisvl` 0.32.0 is the first release that requires Python 3.11. If you pin
-`redisvl` below 0.32.0, raise the pin before upgrading.
+The minimum `redisvl` version is now 0.32.0 to correctly handle RESP3 search
+replies with `redis-py` 6.x. Earlier releases can break `list()`, `prune()`,
+and `delete_thread()` on RESP3 clients. If you pin `redisvl` below 0.32.0,
+raise the pin before upgrading.
 
 ## Migrating to 0.2.0 from 0.1.x
 
