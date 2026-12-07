@@ -29,7 +29,7 @@ The project consists of three main components:
 The project supports Python 3.10 through 3.15 and requires the following main Python dependencies:
 
 - `redis>=6.3.0`
-- `redisvl>=0.31.0`
+- `redisvl>=0.28.0`
 - `langgraph-checkpoint>=4.1.1`
 
 ### Redis Modules Requirements
