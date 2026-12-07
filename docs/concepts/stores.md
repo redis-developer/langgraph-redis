@@ -48,17 +48,24 @@ Each store item is a JSON document stored via RedisJSON:
 
 ```json
 {
-    "prefix": "users.user-123.preferences",
+    "prefix": "users\\.user\\-123\\.preferences",
+    "namespace_exact": "7573657273.757365722d313233.707265666572656e636573",
+    "namespace_prefixes": "7573657273,7573657273.757365722d313233,7573657273.757365722d313233.707265666572656e636573",
     "key": "theme",
     "value": "{\"value\": \"dark\"}",
     "created_at": 1700000000,
-    "updated_at": 1700000000
+    "updated_at": 1700000000,
+    "doc_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 }
 ```
 
-The document key in Redis is `store:{uuid}`, where the UUID is deterministically derived from the namespace and key. This means `put()` with the same namespace and key performs an upsert.
+The document key in Redis is `store:{ulid}`, with the generated ULID also stored in `doc_id` for stable listing order. Calling `put()` with the same namespace and key replaces the existing item.
 
-A RediSearch index over the `prefix` and `key` fields enables efficient lookups and prefix-based listing without key scanning.
+Namespace reads use two case-sensitive TAG fields. `namespace_exact` encodes the full namespace, while `namespace_prefixes` contains that path and all its ancestors. Each label is UTF-8 hex, periods separate labels, and commas separate ancestor paths. Exact lookups combine `namespace_exact` with `key`; prefix searches filter on `namespace_prefixes` before ranking or pagination. The TEXT field `prefix` remains for cleanup queries and namespace reconstruction. Vector documents carry the same namespace TAG fields.
+
+Namespace matching is case-sensitive and respects whole labels: `("users",)` matches descendants such as `("users", "user-123")`, but neither `("Users",)` nor `("user",)` matches those items.
+
+Use `put()` or `aput()` to populate the metadata consistently. Documents written directly without the TAG fields are invisible to namespace-filtered reads. For existing stores, follow [Upgrading Existing Stores](../user_guide/stores.md#upgrading-existing-stores) before using the new read path.
 
 ## Vector Search Integration
 
