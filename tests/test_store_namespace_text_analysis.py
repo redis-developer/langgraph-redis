@@ -1030,7 +1030,7 @@ async def test_vector_namespace_filter_does_not_overshoot_server_limit(
     assert await s.asearch(("CAROL",), query="hello", limit=1) == []
 
 
-@pytest.mark.parametrize("label", ['  A, "quoted" \\ user  ', "Café 🦊"])
+@pytest.mark.parametrize("label", ['  A, "quoted" \\ user  ', "Café 🦊", "X"])
 async def test_namespace_fields_preserve_labels_and_wildcard_positions(
     namespace_store: RedisStore | AsyncRedisStore,
     label: str,
