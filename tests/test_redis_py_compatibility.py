@@ -25,7 +25,6 @@ from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.store.redis import RedisStore
 from langgraph.store.redis.aio import AsyncRedisStore
 
-
 # redis-py 8 leaves the protocol configuration unset by default; earlier
 # supported releases configure RESP2. These tests inspect configuration only.
 _PROTOCOL_CASES = [
