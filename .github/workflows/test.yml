@@ -29,14 +29,14 @@ jobs:
         python-version: [ '3.10', 3.11, 3.12, 3.13 ]
         # '8.2' is the oldest Redis 8 we test and '8' the newest.
         redis-version: [ '8.2', '8' ]
-        deps: [ 'locked' ]
-        include:
-          # One extra job on the newest redisvl, redis and langgraph-checkpoint
-          # that pyproject.toml allows; every other package stays locked.
-          # Match the locked Python 3.13 / Redis 8 job to isolate dependency
-          # changes while testing against the newest Redis 8.
-          - python-version: 3.13
-            redis-version: '8'
+        # 'latest' moves redisvl, redis and langgraph-checkpoint to the newest
+        # releases pyproject.toml allows; every other package stays locked.
+        deps: [ 'locked', 'latest' ]
+        exclude:
+          # Latest deps run on every Python version against the newest Redis 8
+          # only. Each one has a locked twin on the same Python and Redis, so a
+          # failure only the latest job shows comes from the dependency update.
+          - redis-version: '8.2'
             deps: 'latest'
 
     steps:
