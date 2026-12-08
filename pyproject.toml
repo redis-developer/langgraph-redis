@@ -1,55 +1,83 @@
-[tool.poetry]
+[project]
 name = "langgraph-checkpoint-redis"
 version = "0.6.0"
 description = "Redis implementation of the LangGraph agent checkpoint saver and store."
-authors = ["Redis Inc. <applied.ai@redis.com>"]
+authors = [{ name = "Redis Inc.", email = "applied.ai@redis.com" }]
 license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
-repository = "https://www.github.com/redis-developer/langgraph-redis"
+requires-python = ">=3.10,<3.15"
 keywords = ["ai", "redis", "redis-client", "vector-database", "agents", "langgraph", "langchain"]
 classifiers = [
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "License :: OSI Approved :: MIT License",
 ]
-packages = [{ include = "langgraph" }]
+dependencies = [
+    "langgraph-checkpoint>=4.1.1,<5.0.0",
+    "redisvl>=0.28.0,<1.0.0",
+    "redis>=6.3.0,!=8.0.0,<9.0",
+    "orjson>=3.9.0,<4.0.0",
+    "tomli>=2.0.1,<3.0.0; python_version < '3.11'",
+]
 
-[tool.poetry.dependencies]
-python = ">=3.10,<3.15"
-langgraph-checkpoint = ">=4.1.1,<5.0.0"
-redisvl = ">=0.28.0,<1.0.0"
-redis = ">=6.3.0,!=8.0.0,<9.0"
-orjson = "^3.9.0"
-tomli = { version = "^2.0.1", python = "<3.11" }
+[project.urls]
+Repository = "https://www.github.com/redis-developer/langgraph-redis"
 
-[tool.poetry.group.dev.dependencies]
-langgraph = ">=1.2.14"
-black = ">=26.3.1,<27"
-codespell = "^2.4.1"
-pytest = ">=9.0.3,<10"
-anyio = "^4.10.0"
-pytest-asyncio = "^1.1.0"
-pytest-xdist = { extras = ["psutil"], version = "^3.8.0" }
-pytest-mock = "^3.14.1"
-mypy = ">=1.11.0,<2"
-aioconsole = "^0.8.1"
-langchain-openai = ">=1.1.14,<2"
-testcontainers = "^4.12.0"
-isort = "^6.0.1"
-cryptography = ">=48.0.1"
-coverage = "^7.10.3"
-pytest-cov = "^6.2.1"
-vulture = "^2.14"
-pympler = "^1.1"
-aiofiles = "^24.1.0"
-langmem = "^0.0.30"
-sentence-transformers = "^5.3.0"
-langchain-core = ">=1.4.9,<2"
-pygments = ">=2.20.0,<3"
-requests = ">=2.33.1,<3"
+[dependency-groups]
+dev = [
+    "langgraph>=1.2.14",
+    "black>=26.3.1,<27",
+    "codespell>=2.4.1,<3.0.0",
+    "pytest>=9.0.3,<10",
+    "anyio>=4.10.0,<5.0.0",
+    "pytest-asyncio>=1.1.0,<2.0.0",
+    "pytest-xdist[psutil]>=3.8.0,<4.0.0",
+    "pytest-mock>=3.14.1,<4.0.0",
+    "mypy>=1.11.0,<2",
+    "aioconsole>=0.8.1,<0.9.0",
+    "langchain-openai>=1.1.14,<2",
+    "testcontainers>=4.12.0,<5.0.0",
+    "isort>=6.0.1,<7.0.0",
+    "cryptography>=48.0.1",
+    "coverage>=7.10.3,<8.0.0",
+    "pytest-cov>=6.2.1,<7.0.0",
+    "vulture>=2.14,<3.0",
+    "pympler>=1.1,<2.0",
+    "aiofiles>=24.1.0,<25.0.0",
+    "langmem>=0.0.30,<0.0.31",
+    "sentence-transformers>=5.3.0,<6.0.0",
+    "langchain-core>=1.4.9,<2",
+    "pygments>=2.20.0,<3",
+    "requests>=2.33.1,<3",
+]
+docs = [
+    "sphinx>=7.0",
+    "sphinx-book-theme>=1.1.0",
+    "myst-nb>=1.0",
+    "sphinx-design>=0.5",
+    "sphinx-copybutton>=0.5",
+    "sphinx-favicon>=1.0",
+    "pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# langgraph/ and langgraph/checkpoint/ are namespace packages shared with the
+# upstream langgraph distribution, so they deliberately have no __init__.py.
+packages = ["langgraph"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/langgraph", "/README.md", "/LICENSE"]
+
+[tool.uv]
+required-version = ">=0.13.13"
 
 [tool.pytest.ini_options]
 # --strict-markers will raise errors on unknown marks.
@@ -71,24 +99,6 @@ filterwarnings = [
     # Ignore redisvl internal deprecation warning for get_async_redis_connection
     "ignore:get_async_redis_connection will become async:DeprecationWarning:redisvl.redis.connection",
 ]
-
-[tool.poetry.scripts]
-format = "scripts:format"
-check-format = "scripts:check_format"
-sort-imports = "scripts:sort_imports"
-check-sort-imports = "scripts:check_sort_imports"
-check-lint = "scripts:check_lint"
-check-mypy = "scripts:check_mypy"
-test = "scripts:test"
-test-verbose = "scripts:test_verbose"
-test-coverage = "scripts:test_coverage"
-coverage-report = "scripts:coverage_report"
-coverage-html = "scripts:coverage_html"
-find-dead-code = "scripts:find_dead_code"
-
-[build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
 
 [tool.black]
 target-version = ['py310', 'py311', 'py312', 'py313', 'py314']
@@ -125,7 +135,6 @@ omit = [
     "*/tests/*",
     "*/test_*",
     "*/__pycache__/*",
-    "*/scripts.py",
     "*/examples/*"
 ]
 

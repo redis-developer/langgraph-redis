@@ -15,6 +15,12 @@ Install from PyPI using pip:
 pip install langgraph-checkpoint-redis
 ```
 
+Or using uv:
+
+```bash
+uv add langgraph-checkpoint-redis
+```
+
 Or using Poetry:
 
 ```bash
