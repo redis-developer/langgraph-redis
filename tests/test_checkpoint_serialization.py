@@ -8,9 +8,13 @@ This file tests:
 - TTL (Time To Live) operations on checkpoint writes
 """
 
+import base64
 from contextlib import contextmanager
+from typing import Any
 from uuid import uuid4
 
+import orjson
+import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -20,6 +24,9 @@ from langgraph.checkpoint.base import (
 )
 
 from langgraph.checkpoint.redis import RedisSaver
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+from langgraph.checkpoint.redis.ashallow import AsyncShallowRedisSaver
+from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
 
 
 @contextmanager
@@ -758,3 +765,154 @@ def test_message_dict_format_handling(redis_url: str) -> None:
     assert isinstance(deserialized, HumanMessage)
     assert deserialized.content == "what is the weather in SF, CA?"
     assert deserialized.id == "19fb5cce-473a-408c-8b2b-fcb3587b1661"
+
+
+def _compat_record(raw: dict, wire: dict, codec: str | None) -> dict:
+    raw["checkpoint"]["channel_values"] = {
+        "payload": wire,
+        "binary": {"__bytes__": "YWJj"},
+    }
+    raw["checkpoint"].pop("type", None)
+    if codec is not None:
+        raw["checkpoint"]["type"] = codec
+    raw["metadata"] = orjson.dumps(
+        {"source": "input", "step": 0, "payload": wire}
+    ).decode()
+    return raw
+
+
+def _assert_compatible_reads(
+    current: Any, history: list, channels: dict, expected: dict
+) -> None:
+    for item in (current, history[0]):
+        assert item.checkpoint["channel_values"] == {
+            "payload": expected,
+            "binary": b"abc",
+        }
+        assert item.metadata["payload"] == expected
+        assert item.pending_writes == [("task", "payload", expected)]
+    assert channels == {"payload": expected, "binary": b"abc"}
+
+
+@pytest.mark.parametrize("saver_cls", [RedisSaver, ShallowRedisSaver])
+@pytest.mark.parametrize("codec", [None, "json", "msgpack", "redis-json-typed"])
+def test_saver_reads_both_json_formats(
+    redis_url: str,
+    saver_cls: Any,
+    codec: str | None,
+    typed_json_record: tuple[dict, dict],
+) -> None:
+    wire, values = typed_json_record
+    expected = values if codec == "redis-json-typed" else wire
+    config = {"configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}}
+    checkpoint = empty_checkpoint()
+    with saver_cls.from_conn_string(redis_url) as saver:
+        saver.setup()
+        saved = saver.put(config, checkpoint, {"source": "input", "step": 0}, {})
+        saver.put_writes(saved, [("payload", None)], "task")
+        redis_json = saver._redis.json()
+        key = next(saver._redis.scan_iter(match="checkpoint:*"))
+        raw = redis_json.get(key)
+        assert raw["checkpoint"]["type"] == "json"
+        raw = _compat_record(raw, wire, codec)
+        redis_json.set(key, "$", raw)
+        write_key = next(saver._redis.scan_iter(match="checkpoint_write:*"))
+        write_codec = "redis-json-typed" if codec == "redis-json-typed" else "json"
+        redis_json.set(write_key, "$.type", write_codec)
+        redis_json.set(
+            write_key, "$.blob", base64.b64encode(orjson.dumps(wire)).decode()
+        )
+
+        current = saver.get_tuple(saved)
+        _assert_compatible_reads(
+            current,
+            list(saver.list(config)),
+            saver.get_channel_values(
+                config["configurable"]["thread_id"], "", checkpoint["id"]
+            ),
+            expected,
+        )
+        assert redis_json.get(key) == raw  # Reads must not rewrite records.
+
+        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed = {
+            **current.checkpoint,
+            "id": empty_checkpoint()["id"],
+            "channel_values": resumed_values,
+        }
+        saver.put(saved, resumed, {"source": "input", "step": 1}, {})
+        checkpoints = [
+            redis_json.get(k)["checkpoint"]
+            for k in saver._redis.scan_iter(match="checkpoint:*")
+        ]
+        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
+            "msgpack" if codec == "msgpack" else "json"
+        )
+        history = list(saver.list(config))
+        assert history[0].checkpoint["channel_values"] == resumed_values
+        if saver_cls is RedisSaver:
+            assert len(history) == 2
+            assert history[1].checkpoint["channel_values"]["payload"] == expected
+            assert history[1].metadata["payload"] == expected
+
+
+@pytest.mark.parametrize("saver_cls", [AsyncRedisSaver, AsyncShallowRedisSaver])
+@pytest.mark.parametrize("codec", [None, "json", "msgpack", "redis-json-typed"])
+async def test_async_saver_reads_both_json_formats(
+    redis_url: str,
+    saver_cls: Any,
+    codec: str | None,
+    typed_json_record: tuple[dict, dict],
+) -> None:
+    wire, values = typed_json_record
+    expected = values if codec == "redis-json-typed" else wire
+    config = {"configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}}
+    checkpoint = empty_checkpoint()
+    async with saver_cls.from_conn_string(redis_url) as saver:
+        await saver.asetup()
+        saved = await saver.aput(config, checkpoint, {"source": "input", "step": 0}, {})
+        await saver.aput_writes(saved, [("payload", None)], "task")
+        redis_json = saver._redis.json()
+        key = await anext(saver._redis.scan_iter(match="checkpoint:*"))
+        raw = await redis_json.get(key)
+        assert raw["checkpoint"]["type"] == "json"
+        raw = _compat_record(raw, wire, codec)
+        await redis_json.set(key, "$", raw)
+        write_key = await anext(saver._redis.scan_iter(match="checkpoint_write:*"))
+        write_codec = "redis-json-typed" if codec == "redis-json-typed" else "json"
+        await redis_json.set(write_key, "$.type", write_codec)
+        await redis_json.set(
+            write_key, "$.blob", base64.b64encode(orjson.dumps(wire)).decode()
+        )
+
+        current = await saver.aget_tuple(saved)
+        _assert_compatible_reads(
+            current,
+            [item async for item in saver.alist(config)],
+            await saver.aget_channel_values(
+                config["configurable"]["thread_id"], "", checkpoint["id"]
+            ),
+            expected,
+        )
+        assert await redis_json.get(key) == raw
+
+        resumed_values = {"ok": b"abc" if codec == "msgpack" else True}
+        resumed = {
+            **current.checkpoint,
+            "id": empty_checkpoint()["id"],
+            "channel_values": resumed_values,
+        }
+        await saver.aput(saved, resumed, {"source": "input", "step": 1}, {})
+        checkpoints = [
+            (await redis_json.get(k))["checkpoint"]
+            async for k in saver._redis.scan_iter(match="checkpoint:*")
+        ]
+        assert next(c for c in checkpoints if c["id"] == resumed["id"])["type"] == (
+            "msgpack" if codec == "msgpack" else "json"
+        )
+        history = [item async for item in saver.alist(config)]
+        assert history[0].checkpoint["channel_values"] == resumed_values
+        if saver_cls is AsyncRedisSaver:
+            assert len(history) == 2
+            assert history[1].checkpoint["channel_values"]["payload"] == expected
+            assert history[1].metadata["payload"] == expected

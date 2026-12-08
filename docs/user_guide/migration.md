@@ -11,6 +11,23 @@ details, refer to the migration documents in the repository root:
 - [`MIGRATION_0.1.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.1.0.md) -- initial migration guide
 - [`MIGRATION_0.2.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.2.0.md) -- migration from 0.1.x to 0.2.0
 
+## Preparing for typed Redis JSON records
+
+Version 0.7.0 can read both legacy records and records tagged
+`redis-json-typed`, including checkpoint metadata, pending writes, and store
+values. It continues writing the legacy format. Reads do not rewrite records.
+
+Upgrade every worker to 0.7.0 or later before deploying 0.8.0, which enables
+typed writes. Once typed records have been written, the oldest supported
+rollback target is 0.7.0.
+
+Reader compatibility does not make legacy writes lossless: a compatibility
+worker that rewrites a typed value still has the existing serialization
+limitations. The 0.8.0 writer release addresses those limitations.
+
+We target removing legacy decoding in **1.0.0**, with migration guidance at that
+time.
+
 ## Migrating to 0.2.0 from 0.1.x
 
 Version 0.2.0 is a major upgrade that brings compatibility with LangGraph 1.0,

@@ -287,7 +287,9 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
             # Extract channel values from the checkpoint (they're stored inline)
             channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
             # Deserialize them since they're stored in serialized form
-            channel_values = self._deserialize_channel_values(channel_values)
+            channel_values = self._deserialize_channel_values(
+                channel_values, type_=self._codec_type(checkpoint)
+            )
 
             # Parse metadata
             raw_metadata = getattr(doc, "$.metadata", "{}")
@@ -305,6 +307,7 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
                 for k, v in metadata_dict.items()
             }
             metadata = cast(CheckpointMetadata, sanitized_metadata)
+            metadata = self._load_metadata(metadata, type_=self._codec_type(checkpoint))
 
             # Load checkpoint with inline channel values
             checkpoint_param = self._load_checkpoint(
@@ -362,7 +365,9 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         # Extract channel values from the checkpoint (they're stored inline)
         channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
         # Deserialize them since they're stored in serialized form
-        channel_values = self._deserialize_channel_values(channel_values)
+        channel_values = self._deserialize_channel_values(
+            channel_values, type_=self._codec_type(checkpoint)
+        )
 
         # Parse metadata
         metadata = checkpoint_data.get("metadata", {})
@@ -398,7 +403,9 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
                 }
             },
             checkpoint=checkpoint_param,
-            metadata=cast(CheckpointMetadata, sanitized_metadata),
+            metadata=self._load_metadata(
+                sanitized_metadata, type_=self._codec_type(checkpoint)
+            ),
             parent_config=None,
             pending_writes=pending_writes,
         )
@@ -577,17 +584,20 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
             return {}
 
         # checkpoint_data[0] is already a deserialized dict
-        checkpoint = (
-            checkpoint_data[0] if isinstance(checkpoint_data, list) else checkpoint_data
+        checkpoint = cast(
+            dict[str, Any],
+            (
+                checkpoint_data[0]
+                if isinstance(checkpoint_data, list)
+                else checkpoint_data
+            ),
         )
         channel_values = checkpoint.get("channel_values", {})
 
         # Deserialize channel values since they're stored in serialized form
-        # Cast to dict[str, Any] as we know this is the correct type from checkpoint structure
-        from typing import cast
-
         return self._deserialize_channel_values(
-            cast(dict[str, Any], channel_values) if channel_values else {}
+            channel_values,
+            type_=self._codec_type(checkpoint),
         )
 
     def _load_pending_sends(
