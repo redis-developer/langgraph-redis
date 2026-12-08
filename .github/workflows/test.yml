@@ -12,6 +12,10 @@ on:
 
   workflow_dispatch:
 
+# Tests only need to read the repository. Latest-dependency jobs run
+# freshly published package code, so the token gets nothing more.
+permissions:
+  contents: read
 
 env:
   POETRY_VERSION: "1.8.3"
@@ -42,6 +46,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v3
+        with:
+          # Later steps don't use git, so don't leave the token in .git/config.
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v4
