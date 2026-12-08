@@ -26,7 +26,7 @@ The project consists of three main components:
 
 ### Python Dependencies
 
-The project requires the following main Python dependencies:
+The project supports Python 3.10 through 3.15 and requires the following main Python dependencies:
 
 - `redis>=6.3.0`, excluding 8.0.0
 - `redisvl>=0.28.0`
