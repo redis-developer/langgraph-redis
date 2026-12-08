@@ -59,6 +59,7 @@ from langgraph.store.redis.base import (
     _indexing_done,
     _is_missing_index,
     _matches_filter,
+    _missing_cursor_error,
     _namespace_to_text,
     _rebuild_lock_name,
     _row_to_item,
@@ -68,7 +69,7 @@ from langgraph.store.redis.base import (
     logger,
 )
 
-from ._redisvl_compat import _tag_escaper
+from ._redisvl_compat import _tag_escaper, _to_aggregate_result
 from .token_unescaper import TokenUnescaper
 
 _token_unescaper = TokenUnescaper()
@@ -225,10 +226,11 @@ class AsyncRedisStore(
 
         attempted: set[str] = set()
         while True:
-            request = self._missing_sort_field_request()
             # redis-py's annotation for the async aggregate() leaves out
             # AggregateRequest, which it accepts as the sync one does.
-            rows = (await search.aggregate(request)).rows  # type: ignore[arg-type]
+            request = self._missing_sort_field_request()
+            reply = await search.aggregate(request)  # type: ignore[arg-type]
+            rows = _to_aggregate_result(reply, request).rows
             backfill = [
                 (key, doc_id)
                 for key, doc_id in self._sort_field_backfill(rows)
@@ -968,11 +970,16 @@ class AsyncRedisStore(
         with a cursor, which reaches all of them, also beyond the server's FT.SEARCH limit.
         """
         matched: list[tuple[str, dict[str, Any]]] = []
-        res = await self.store_index.aggregate(
-            _filtered_search_request(query_str, offset, limit)
-        )
+        request = _filtered_search_request(query_str, offset, limit)
+        res = _to_aggregate_result(await self.store_index.aggregate(request), request)
         while True:
+            if res.cursor is None:
+                raise _missing_cursor_error(self.store_index.name)
             for row in res.rows:
+                # A document that expires while the query runs comes back as
+                # an empty row
+                if not row:
+                    continue
                 store_key, data = _aggregate_row_to_doc(row)
                 if _matches_filter(data.get("value", {}), filter):
                     matched.append((store_key, data))
@@ -987,7 +994,8 @@ class AsyncRedisStore(
                 except RedisError:
                     pass  # The cursor expires on its own after its idle timeout
                 break
-            res = await self.store_index.aggregate(res.cursor)
+            cursor = res.cursor
+            res = _to_aggregate_result(await self.store_index.aggregate(cursor), cursor)
         return matched[offset : offset + limit]
 
     async def _batch_search_ops(

@@ -40,6 +40,7 @@ from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.aggregation import AggregateRequest
 from redis.exceptions import ResponseError
+from redisvl.exceptions import RedisSearchError
 from redisvl.index import SearchIndex
 from redisvl.redis.connection import (
     convert_index_info_to_schema,
@@ -109,6 +110,19 @@ def _filtered_search_request(
         AggregateRequest(query_str)
         .load("@__key", "$")
         .cursor(count=max(offset + limit, FILTER_READ_SIZE))
+    )
+
+
+def _missing_cursor_error(index_name: str) -> RedisSearchError:
+    """The error for a cursored FT.AGGREGATE reply that carries no cursor.
+
+    Reading on as if it were the last page would quietly drop every match the
+    cursor had not reached yet."""
+    return RedisSearchError(
+        f"FT.AGGREGATE on index '{index_name}' was run WITHCURSOR, but the reply "
+        "has no cursor id, so the rest of the matches can't be read. Redis 8 "
+        "replies [results, cursor_id]; a proxy in between may have changed the "
+        "reply."
     )
 
 
