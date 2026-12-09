@@ -107,6 +107,25 @@ for ct in saver.list(config, filter={"source": "loop", "step": 3}):
     print(ct.checkpoint)
 ```
 
+Custom metadata fields are supported by all four full and shallow, sync and
+async savers:
+
+```python
+# Find the ten newest checkpoints whose stored metadata has user_id="alice".
+for ct in saver.list(None, filter={"user_id": "alice"}, limit=10):
+    print(ct.config)
+```
+
+Custom fields use Python equality, as in `InMemorySaver`: lists and dictionaries
+must match the whole stored value. A missing key compares as `None`. Indexed
+filters (`source`, `step`, `thread_id`, and `run_id`) narrow the Redis query;
+custom filters are checked against decoded metadata. Matching checkpoints are
+ordered newest first, and `limit` is applied after matching. `limit=0` retains its
+existing meaning of no limit. Negative limits raise `ValueError`, with or without
+metadata filters. Custom-filtered listings read every candidate allowed by the
+indexed filters, so a narrow thread
+configuration or indexed filter can reduce the work for large histories.
+
 ### Thread Management
 
 **delete_thread** -- Remove all checkpoints and writes for a thread:
