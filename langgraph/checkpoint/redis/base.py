@@ -722,8 +722,10 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                 continue
             values = safely_decode(row)
             fields = dict(zip(values[::2], values[1::2]))
-            checkpoint = orjson.loads(fields["$.checkpoint"])
-            metadata = orjson.loads(fields["$.metadata"])
+            # A damaged document only fails a listing that would return it,
+            # as without a custom filter; it doesn't fail every candidate scan.
+            checkpoint = orjson.loads(fields.get("$.checkpoint", "{}"))
+            metadata = orjson.loads(fields.get("$.metadata", "{}"))
             # The async shallow saver stores metadata as a JSON string.
             if isinstance(metadata, str):
                 metadata = orjson.loads(metadata)
