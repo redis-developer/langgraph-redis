@@ -413,6 +413,22 @@ async def test_metadata_cursor_skips_expired_unread_checkpoints(
     assert _metadata_cursor_count(saver, client) == 0
 
 
+@pytest.mark.parametrize("missing_field", ["$.metadata", "$.checkpoint"])
+async def test_metadata_filter_skips_damaged_nonmatching_checkpoint(
+    metadata_saver: Any, client: Redis, missing_field: str
+) -> None:
+    alice = await _put_metadata_checkpoint(metadata_saver, 0, {"user_id": "alice"})
+    await _put_metadata_checkpoint(metadata_saver, 1, {"user_id": "bob"})
+    (key,) = client.scan_iter(match="checkpoint:metadata-1:*")
+    client.json().delete(key, missing_field)
+
+    matches = await _list_metadata_checkpoints(
+        metadata_saver, filter={"user_id": "alice"}
+    )
+    assert [item.config for item in matches] == [alice]
+    assert _metadata_cursor_count(metadata_saver, client) == 0
+
+
 @pytest.mark.parametrize(
     "metadata_client_options",
     [pytest.param({"protocol": 2}, id="resp2"), *RESP3_CLIENTS],
