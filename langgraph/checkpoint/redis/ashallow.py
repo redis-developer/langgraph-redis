@@ -283,6 +283,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         limit: Optional[int] = None,
     ) -> AsyncIterator[CheckpointTuple]:
         """List checkpoints from Redis asynchronously."""
+        self._validate_list_limit(limit)
         query_filter = []
 
         if config:
@@ -300,18 +301,8 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
                     Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns)
                 )
 
-        if filter:
-            for key, value in filter.items():
-                if key == "source":
-                    query_filter.append(Tag("source") == value)
-                elif key == "step":
-                    query_filter.append(Num("step") == value)
-                elif key == "thread_id":
-                    query_filter.append(Tag("thread_id") == to_storage_safe_id(value))
-                elif key == "run_id":
-                    query_filter.append(Tag("run_id") == to_storage_safe_id(value))
-                else:
-                    raise ValueError(f"Unsupported filter key: {key}")
+        indexed_filters, metadata_filter = self._split_metadata_filters(filter)
+        query_filter.extend(indexed_filters)
 
         if before:
             before_checkpoint_id = get_checkpoint_id(before)
@@ -327,20 +318,26 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
             combined_filter &= expr
 
         # Sort by checkpoint_id in descending order to get most recent checkpoints first
+        return_fields = [
+            "thread_id",
+            "checkpoint_ns",
+            "$.checkpoint",
+            "$.metadata",
+        ]
         query = FilterQuery(
             filter_expression=combined_filter,
-            return_fields=[
-                "thread_id",
-                "checkpoint_ns",
-                "$.checkpoint",
-                "$.metadata",
-            ],
+            return_fields=return_fields,
             num_results=limit or 100,  # Set higher limit to retrieve more results
             sort_by=("checkpoint_id", "DESC"),
         )
 
-        results = await self.checkpoints_index.search(query)
-        for doc in results.docs:
+        if metadata_filter:
+            docs = await self._asearch_metadata_matches(
+                combined_filter, return_fields, metadata_filter, limit
+            )
+        else:
+            docs = (await self.checkpoints_index.search(query)).docs
+        for doc in docs:
             thread_id = cast(str, getattr(doc, "thread_id", ""))
             checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
 

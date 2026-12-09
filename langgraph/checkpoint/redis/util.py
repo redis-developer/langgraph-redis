@@ -13,9 +13,11 @@ configured with decode_responses.
 
 import uuid
 from contextlib import contextmanager
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, cast
 
+from redis.commands.search.aggregation import AggregateResult, Cursor
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 from redisvl.exceptions import RedisSearchError
 from ulid import ULID
 
@@ -190,3 +192,77 @@ def unwrap_connection_errors() -> Iterator[None]:
         if isinstance(cause, RedisConnectionError):
             raise cause from None
         raise
+
+
+# RESP3 compatibility for RedisVL versions preceding
+# https://github.com/redis/redis-vl-python/pull/836. Explicitly routed cluster
+# commands also bypass redis-py's Search parser and need raw RESP2 handling.
+def _value(mapping: dict[Any, Any], key: str, default: Any = None) -> Any:
+    """A RESP3 map entry, whether the client decoded its keys or not."""
+    return mapping.get(key, mapping.get(key.encode(), default))
+
+
+def _to_aggregate_result(reply: Any, request: Any = None) -> AggregateResult:
+    """An FT.AGGREGATE reply as an ``AggregateResult`` on any protocol.
+
+    On a client created with ``protocol=3``, redis-py returns the reply Redis
+    sent: a map, or ``[map, cursor_id]`` for an aggregate run WITHCURSOR and
+    for each cursor read. It is converted here, with rows in RESP2's flat ``[name, value, ...]``
+    shape. Anything else, such as the ``AggregateResult`` redis-py builds from
+    a RESP2 reply, is returned unchanged. When ``request`` is a ``Cursor``, its
+    cid is updated in place and it becomes the result's cursor, as redis-py
+    does on RESP2. Raw RESP2 cursor replies from explicitly routed cluster
+    commands are parsed here too.
+    """
+    if isinstance(reply, AggregateResult):
+        return reply
+
+    if not isinstance(reply, (dict, list)):
+        return cast(AggregateResult, reply)
+
+    has_cursor = False
+    cursor_id = 0
+    if isinstance(reply, list):
+        data = reply[0] if len(reply) > 0 else {}
+        cursor_id = int(reply[1]) if len(reply) > 1 else 0
+        has_cursor = True
+    else:
+        data = reply
+
+    rows: list[list[Any]] = []
+    if isinstance(data, list):
+        # Explicitly routed cluster commands bypass redis-py's Search parser.
+        # RESP2 cursor replies are [[row_count, row, ...], cursor_id].
+        rows = data[1:]
+    elif isinstance(data, dict):
+        err = _value(data, "error")
+        if err:
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            raise ResponseError(str(err))
+
+        raw_results = _value(data, "results", [])
+        if isinstance(raw_results, list):
+            for item in raw_results:
+                if isinstance(item, dict):
+                    attrs = _value(item, "extra_attributes")
+                    if isinstance(attrs, dict):
+                        rows.append([part for pair in attrs.items() for part in pair])
+                    else:
+                        rows.append([])
+                elif isinstance(item, list):
+                    rows.append(list(item))
+                else:
+                    rows.append([])
+    else:
+        return cast(AggregateResult, reply)
+
+    cursor: Optional[Cursor] = None
+    if has_cursor:
+        if isinstance(request, Cursor):
+            request.cid = cursor_id
+            cursor = request
+        else:
+            cursor = Cursor(cursor_id)
+
+    return AggregateResult(rows, cursor, None)  # type: ignore[arg-type]

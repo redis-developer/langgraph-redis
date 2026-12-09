@@ -11,8 +11,10 @@ from operator import index
 from typing import (
     AbstractSet,
     Any,
+    Callable,
     Dict,
     Generic,
+    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -33,12 +35,21 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.types import ChannelProtocol
+from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
+from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
+from redis.cluster import RedisCluster
+from redis.commands.search.aggregation import AggregateRequest, Cursor
+from redis.commands.search.document import Document
 from redis.commands.search.result import Result
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterException, RedisError, ResponseError
+from redisvl.exceptions import RedisSearchError
+from redisvl.index import AsyncSearchIndex, SearchIndex
 from redisvl.query import FilterQuery
-from redisvl.query.filter import FilterExpression, Tag
+from redisvl.query.filter import FilterExpression, Num, Tag
 
 from langgraph.checkpoint.redis.util import (
+    _to_aggregate_result,
     from_storage_safe_id,
     from_storage_safe_str,
     safely_decode,
@@ -84,6 +95,36 @@ _TTL_RETRY_ATTEMPTS = 3
 # start at one and double, so short walks stay cheap and long ones need few trips.
 _PRUNE_READ_BATCH_LIMIT = 128
 _TTL_RETRY_BASE_DELAY_SECONDS = 0.05
+
+# Metadata isn't indexed. An unsorted cursor reaches every candidate without
+# FT.SEARCH's result cap or the cap on sorted aggregates; sort matches locally.
+_METADATA_FILTER_READ_SIZE = 100
+
+
+def _metadata_filter_request(
+    filter_expression: Union[FilterExpression, str], return_fields: list[str]
+) -> AggregateRequest:
+    fields = dict.fromkeys(["checkpoint_id", *return_fields])
+    return (
+        AggregateRequest(str(filter_expression))
+        .load("@__key", *(f if f.startswith("$") else f"@{f}" for f in fields))
+        .cursor(count=_METADATA_FILTER_READ_SIZE)
+        .dialect(2)
+    )
+
+
+def _execute_metadata_aggregate(
+    execute: Callable[..., Any],
+    index_name: str,
+    request: Union[AggregateRequest, Cursor],
+) -> Any:
+    """Execute on a bound cluster node without redis-py's implicit routing."""
+    command = (
+        ["FT.CURSOR", "READ", index_name]
+        if isinstance(request, Cursor)
+        else ["FT.AGGREGATE", index_name]
+    )
+    return execute(*command, *request.build_args())
 
 
 def expire_with_retry(
@@ -645,6 +686,147 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
             for idx, (channel, value) in enumerate(writes)
             for t, b in [self.serde.dumps_typed(value)]
         ]
+
+    @staticmethod
+    def _validate_list_limit(limit: Optional[int]) -> None:
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be >= 0")
+
+    @staticmethod
+    def _split_metadata_filters(
+        filters: Optional[dict[str, Any]],
+    ) -> tuple[list[FilterExpression], dict[str, Any]]:
+        """Separate indexed predicates from filters matched against decoded metadata."""
+        indexed_filters: list[FilterExpression] = []
+        metadata_filter: dict[str, Any] = {}
+        for key, value in (filters or {}).items():
+            if key == "source":
+                indexed_filters.append(Tag("source") == value)
+            elif key == "step":
+                indexed_filters.append(Num("step") == value)
+            elif key == "thread_id":
+                indexed_filters.append(Tag("thread_id") == to_storage_safe_id(value))
+            elif key == "run_id":
+                indexed_filters.append(Tag("run_id") == to_storage_safe_id(value))
+            else:
+                metadata_filter[key] = value
+        return indexed_filters, metadata_filter
+
+    def _matching_metadata_documents(
+        self, rows: list[list[Any]], metadata_filter: dict[str, Any]
+    ) -> Iterator[Document]:
+        """Match decoded metadata with InMemorySaver's exact equality semantics."""
+        for row in rows:
+            # Expiring documents can leave empty rows in an aggregate reply.
+            if not row:
+                continue
+            values = safely_decode(row)
+            fields = dict(zip(values[::2], values[1::2]))
+            checkpoint = orjson.loads(fields["$.checkpoint"])
+            metadata = orjson.loads(fields["$.metadata"])
+            # The async shallow saver stores metadata as a JSON string.
+            if isinstance(metadata, str):
+                metadata = orjson.loads(metadata)
+            metadata = {
+                k.replace("\u0000", ""): (
+                    v.replace("\u0000", "") if isinstance(v, str) else v
+                )
+                for k, v in metadata.items()
+            }
+            metadata = self._load_metadata(metadata, type_=self._codec_type(checkpoint))
+            if all(
+                metadata.get(key) == value for key, value in metadata_filter.items()
+            ):
+                # Aggregation LOAD exposes JSON booleans as 0/1, whereas
+                # FT.SEARCH returns "false"/"true" for the same field.
+                if fields.get("has_writes") in ("0", "1"):
+                    fields["has_writes"] = fields["has_writes"] == "1"
+                yield Document(fields.pop("__key"), **fields)
+
+    def _search_metadata_matches(
+        self,
+        filter_expression: Union[FilterExpression, str],
+        return_fields: list[str],
+        metadata_filter: dict[str, Any],
+        limit: Optional[int],
+    ) -> list[Document]:
+        """Read all candidates, then order and limit the metadata matches."""
+        search_index = cast(SearchIndex, self.checkpoints_index)
+        aggregate: Callable[..., Any] = search_index.aggregate
+        execute: Callable[..., Any] = cast(Redis, self._redis).execute_command
+        if isinstance(self._redis, RedisCluster):
+            # Older clients cannot route FT.CURSOR, and a cursor belongs to
+            # the node that created it. Capture that node once per listing.
+            execute = partial(
+                self._redis.execute_command,
+                target_nodes=[self._redis.get_default_node()],
+            )
+            aggregate = partial(_execute_metadata_aggregate, execute, search_index.name)
+        request = _metadata_filter_request(filter_expression, return_fields)
+        result = _to_aggregate_result(aggregate(request), request)
+        docs: list[Document] = []
+        try:
+            while True:
+                if result.cursor is None:
+                    raise RedisSearchError("Metadata filter reply has no cursor id")
+                docs.extend(
+                    self._matching_metadata_documents(result.rows, metadata_filter)
+                )
+                if not result.cursor.cid:
+                    break
+                cursor = result.cursor
+                result = _to_aggregate_result(aggregate(cursor), cursor)
+        finally:
+            if result.cursor and result.cursor.cid:
+                try:
+                    execute("FT.CURSOR", "DEL", search_index.name, result.cursor.cid)
+                except (RedisError, RedisClusterException):
+                    pass  # The cursor expires after its idle timeout.
+        docs.sort(key=lambda doc: doc["checkpoint_id"], reverse=True)
+        return docs[:limit] if limit else docs
+
+    async def _asearch_metadata_matches(
+        self,
+        filter_expression: Union[FilterExpression, str],
+        return_fields: list[str],
+        metadata_filter: dict[str, Any],
+        limit: Optional[int],
+    ) -> list[Document]:
+        """Async version of _search_metadata_matches."""
+        search_index = cast(AsyncSearchIndex, self.checkpoints_index)
+        aggregate: Callable[..., Any] = search_index.aggregate
+        execute: Callable[..., Any] = cast(AsyncRedis, self._redis).execute_command
+        if isinstance(self._redis, AsyncRedisCluster):
+            await self._redis.initialize()
+            execute = partial(
+                self._redis.execute_command,
+                target_nodes=[self._redis.get_default_node()],
+            )
+            aggregate = partial(_execute_metadata_aggregate, execute, search_index.name)
+        request = _metadata_filter_request(filter_expression, return_fields)
+        result = _to_aggregate_result(await aggregate(request), request)
+        docs: list[Document] = []
+        try:
+            while True:
+                if result.cursor is None:
+                    raise RedisSearchError("Metadata filter reply has no cursor id")
+                docs.extend(
+                    self._matching_metadata_documents(result.rows, metadata_filter)
+                )
+                if not result.cursor.cid:
+                    break
+                cursor = result.cursor
+                result = _to_aggregate_result(await aggregate(cursor), cursor)
+        finally:
+            if result.cursor and result.cursor.cid:
+                try:
+                    await execute(
+                        "FT.CURSOR", "DEL", search_index.name, result.cursor.cid
+                    )
+                except (RedisError, RedisClusterException):
+                    pass  # The cursor expires after its idle timeout.
+        docs.sort(key=lambda doc: doc["checkpoint_id"], reverse=True)
+        return docs[:limit] if limit else docs
 
     def _load_metadata(
         self, metadata: Mapping[str, Any], *, type_: str = LEGACY_JSON_TYPE
