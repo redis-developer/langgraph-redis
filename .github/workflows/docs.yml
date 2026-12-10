@@ -28,23 +28,17 @@ jobs:
       - name: Fetch all tags
         run: git fetch --tags
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz for the version above.
+          checksum: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
           python-version: "3.12"
+          enable-cache: true
 
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: latest
-          virtualenvs-create: true
-          virtualenvs-in-project: true
-
-      - name: Install project dependencies
-        run: poetry install --all-extras
-
-      - name: Install docs dependencies
-        run: poetry run pip install -r docs/requirements.txt
+      - name: Install project and docs dependencies
+        run: uv sync --locked --group docs
 
       - name: Build versioned documentation
         run: |
@@ -72,8 +66,8 @@ jobs:
             fi
 
             git checkout "$tag" -- docs/ examples/ || git checkout "$tag" -- docs/
-            poetry run python docs/copy_notebooks.py || true
-            poetry run sphinx-build -b html docs "$OUTPUT_DIR/$tag"
+            uv run --no-sync python docs/copy_notebooks.py || true
+            uv run --no-sync sphinx-build -b html docs "$OUTPUT_DIR/$tag"
             git checkout HEAD -- docs/ examples/ 2>/dev/null || git checkout HEAD -- docs/
 
             if [ -z "$LATEST_TAG" ]; then
@@ -89,8 +83,8 @@ jobs:
           # Build docs for main (current HEAD)
           echo "=== Building docs for main ==="
           git checkout HEAD -- docs/ examples/ 2>/dev/null || true
-          poetry run python docs/copy_notebooks.py
-          poetry run sphinx-build -b html docs "$OUTPUT_DIR/main"
+          uv run --no-sync python docs/copy_notebooks.py
+          uv run --no-sync sphinx-build -b html docs "$OUTPUT_DIR/main"
 
           VERSIONS_JSON=$(echo "$VERSIONS_JSON" | python3 -c "
           import json, sys

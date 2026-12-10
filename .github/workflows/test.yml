@@ -25,7 +25,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  POETRY_VERSION: "1.8.3"
+  UV_VERSION: "0.13.13"
+  # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz for UV_VERSION.
+  UV_CHECKSUM: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
 
 jobs:
   test:
@@ -57,28 +59,26 @@ jobs:
           # Later steps don't use git, so don't leave the token in .git/config.
           persist-credentials: false
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v4
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: ${{ env.POETRY_VERSION }}
+          # Latest jobs install newly published releases, so they neither read
+          # nor write the uv cache that locked jobs and other workflows share.
+          enable-cache: ${{ matrix.deps == 'locked' }}
 
       - name: Install dependencies
         run: |
-          pip wheel --no-cache-dir --use-pep517 ml-dtypes
-          poetry install --all-extras
+          uv sync --locked
 
       - name: Resolve runtime dependencies to the latest allowed releases
         if: matrix.deps == 'latest'
         run: |
-          poetry update --lock redisvl redis langgraph-checkpoint
-          poetry install --all-extras
-          poetry run python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('redisvl', 'redis', 'langgraph-checkpoint')})"
+          uv lock --upgrade-package redisvl --upgrade-package redis --upgrade-package langgraph-checkpoint
+          uv sync
+          uv run --no-sync python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('redisvl', 'redis', 'langgraph-checkpoint')})"
 
       - name: Set Redis image name
         run: |
