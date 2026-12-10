@@ -10,34 +10,34 @@ redis-stop:
 	docker stop langgraph-redis
 
 format:
-	poetry run format
-	poetry run sort-imports
+	poetry run python scripts.py format
+	poetry run python scripts.py sort-imports
 
 check-types:
-	poetry run check-mypy
+	poetry run python scripts.py check-mypy
 
 lint: format check-types
 
 test:
-	poetry run test-verbose
+	poetry run python scripts.py test-verbose
 
 test-all:
-	poetry run test-verbose --run-api-tests
+	poetry run python scripts.py test-verbose --run-api-tests
 
 test-sentinel:
 	poetry run python -m pytest tests/test_sentinel_integration.py -vv -s --run-sentinel-tests
 
 test-coverage:
-	poetry run test-coverage
+	poetry run python scripts.py test-coverage
 
 coverage-report:
-	poetry run coverage-report
+	poetry run python scripts.py coverage-report
 
 coverage-html:
-	poetry run coverage-html
+	poetry run python scripts.py coverage-html
 
 find-dead-code:
-	poetry run find-dead-code
+	poetry run python scripts.py find-dead-code
 
 check: lint test
 

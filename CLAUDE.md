@@ -95,9 +95,9 @@ make lint            # Run formatting, type checking, and other linters
 make check-types     # Run mypy type checking
 make check           # Run both linting and tests
 make find-dead-code  # Find unused code with vulture
-poetry run check-format      # Check formatting without modifying
-poetry run check-sort-imports # Check import sorting
-poetry run check-lint        # Run all linting checks
+poetry run python scripts.py check-format       # Check formatting without modifying
+poetry run python scripts.py check-sort-imports # Check import sorting
+poetry run python scripts.py check-lint         # Run all linting checks
 ```
 
 ### Development
