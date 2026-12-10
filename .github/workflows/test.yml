@@ -12,6 +12,17 @@ on:
 
   workflow_dispatch:
 
+# Tests only need to read the repository. Latest-dependency jobs run
+# freshly published package code, so the token gets nothing more.
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's previous run. Every other event
+# gets a group of its own (the run ID), so pushes to main, nightly runs
+# and manual dispatches are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   POETRY_VERSION: "1.8.3"
@@ -29,19 +40,22 @@ jobs:
         python-version: [ '3.10', 3.11, 3.12, 3.13 ]
         # '8.2' is the oldest Redis 8 we test and '8' the newest.
         redis-version: [ '8.2', '8' ]
-        deps: [ 'locked' ]
-        include:
-          # One extra job on the newest redisvl, redis and langgraph-checkpoint
-          # that pyproject.toml allows; every other package stays locked.
-          # Match the locked Python 3.13 / Redis 8 job to isolate dependency
-          # changes while testing against the newest Redis 8.
-          - python-version: 3.13
-            redis-version: '8'
+        # 'latest' moves redisvl, redis and langgraph-checkpoint to the newest
+        # releases pyproject.toml allows; every other package stays locked.
+        deps: [ 'locked', 'latest' ]
+        exclude:
+          # Latest deps run on every Python version against the newest Redis 8
+          # only. Each one has a locked twin on the same Python and Redis, so a
+          # failure only the latest job shows comes from the dependency update.
+          - redis-version: '8.2'
             deps: 'latest'
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v3
+        with:
+          # Later steps don't use git, so don't leave the token in .git/config.
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v4
