@@ -23,7 +23,8 @@ jobs:
         version: ${{ env.UV_VERSION }}
         checksum: ${{ env.UV_CHECKSUM }}
         python-version: '3.11'
-        enable-cache: true
+        # This job holds GIST_TOKEN, so it doesn't restore a shared cache.
+        enable-cache: false
     
     - name: Install dependencies
       run: |

@@ -65,7 +65,9 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ matrix.python-version }}
-          enable-cache: true
+          # Latest jobs install newly published releases, so they neither read
+          # nor write the uv cache that locked jobs and other workflows share.
+          enable-cache: ${{ matrix.deps == 'locked' }}
 
       - name: Install dependencies
         run: |
