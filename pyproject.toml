@@ -65,6 +65,7 @@ docs = [
 ]
 
 [build-system]
+# Release builds pin this with hashes: see .github/build-constraints.txt.
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 

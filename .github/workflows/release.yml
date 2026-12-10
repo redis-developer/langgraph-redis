@@ -23,8 +23,11 @@ jobs:
           # Never restore a cache into a release build.
           enable-cache: false
 
+      # .github/build-constraints.txt pins hatchling and its dependencies with hashes.
+      # To bump: echo 'hatchling==<version>' | uv pip compile - -p 3.11 \
+      #   --generate-hashes -o .github/build-constraints.txt
       - name: Build package
-        run: uv build
+        run: uv build --build-constraints .github/build-constraints.txt --require-hashes
 
       - name: Upload build
         uses: actions/upload-artifact@v4
