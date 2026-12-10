@@ -26,6 +26,8 @@ concurrency:
 
 env:
   UV_VERSION: "0.13.13"
+  # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz for UV_VERSION.
+  UV_CHECKSUM: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
 
 jobs:
   test:
@@ -58,9 +60,10 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
