@@ -79,6 +79,7 @@ include = ["/langgraph", "/README.md", "/LICENSE"]
 
 [tool.uv]
 required-version = ">=0.13.13"
+exclude-newer = "7 days"
 
 [tool.pytest.ini_options]
 # --strict-markers will raise errors on unknown marks.
