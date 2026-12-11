@@ -12,6 +12,7 @@ handle LangChain message objects.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Iterator
 
 import pytest
@@ -174,13 +175,7 @@ class TestIssue128MessageSerialization:
         assert retrieved_message.tool_calls[0]["name"] == "get_weather"
 
     def test_search_with_message_values(self, store: RedisStore) -> None:
-        """Test searching for items that contain message values.
-
-        Note: When values contain non-JSON-serializable objects like HumanMessage,
-        the entire value is serialized using the serde wrapper. This means filters
-        on nested fields won't work for such values. This test verifies that
-        search works and messages are properly deserialized.
-        """
+        """Filter message-containing values and return deserialized messages."""
         namespace = ("test", "searchable")
 
         # Store items with messages
@@ -194,8 +189,9 @@ class TestIssue128MessageSerialization:
                 },
             )
 
-        # Search without filter (filters don't work on serialized values)
-        results = store.search(namespace)
+        results = store.search(
+            namespace, filter={"topic": ["topic_0", "topic_1", "topic_2"]}
+        )
         assert len(results) == 3
 
         # Verify messages are properly deserialized in all results
@@ -280,3 +276,19 @@ class TestIssue128MessageSerialization:
         assert item is not None
         assert item.value["data"] == b"binary content here"
         assert item.value["name"] == "test"
+
+
+def test_store_preserves_literal_envelopes(
+    store: RedisStore, reserved_marker_literals: dict[str, dict[str, object]]
+) -> None:
+    values = {
+        "native": {"literal": reserved_marker_literals},
+        "typed": {"literal": reserved_marker_literals, "amount": Decimal("1.10")},
+    }
+    for key, value in values.items():
+        store.put(("collision",), key, value)
+        item = store.get(("collision",), key)
+        assert item is not None
+        assert item.value == value
+    items = store.search(("collision",))
+    assert {item.key: item.value for item in items} == values

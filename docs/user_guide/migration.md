@@ -11,19 +11,21 @@ details, refer to the migration documents in the repository root:
 - [`MIGRATION_0.1.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.1.0.md) -- initial migration guide
 - [`MIGRATION_0.2.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.2.0.md) -- migration from 0.1.x to 0.2.0
 
-## Preparing for typed Redis JSON records
+## Typed Redis JSON writes in 0.8.0
 
-Version 0.7.0 can read both legacy records and records tagged
-`redis-json-typed`, including checkpoint metadata, pending writes, and store
-values. It continues writing the legacy format. Reads do not rewrite records.
+New serialized JSON writes use the `redis-json-typed` codec tag, preserving
+supported Python types and escaping literal dictionaries that resemble internal
+markers. Existing records remain readable without a migration. Reads do not
+rewrite historical records; resuming a thread creates new checkpoints without
+converting its older history or pending writes.
 
-Upgrade every worker to 0.7.0 or later before deploying 0.8.0, which enables
-typed writes. Once typed records have been written, the oldest supported
+Before deploying 0.8.0, upgrade every worker to the 0.7.0 compatibility
+release or later. Once typed records have been written, the oldest supported
 rollback target is 0.7.0.
 
-Reader compatibility does not make legacy writes lossless: a compatibility
-worker that rewrites a typed value still has the existing serialization
-limitations. The 0.8.0 writer release addresses those limitations.
+Workers still running 0.7.0 retain the legacy serialization
+limitations when rewriting typed values. Complete the writer upgrade to obtain
+lossless serialization for the supported types.
 
 We target removing legacy decoding in **1.0.0**, with migration guidance at that
 time.
@@ -107,6 +109,30 @@ component:
 
 This change is handled internally by the library's `JsonPlusRedisSerializer`.
 **No action is required** unless you implemented a custom serializer.
+
+The typed writer raises `TypeError` for values the upstream serializer cannot
+serialize, including `complex`, `range`, slots-only custom objects, NumPy
+scalars such as `numpy.float64`, and `fractions.Fraction`. Earlier versions
+could silently save some of these as incomplete constructor dictionaries.
+Before upgrading, check values written to checkpoints and the store, and
+convert unsupported values to representations your application can restore.
+For example, convert NumPy scalars to built-in Python values and store a
+fraction's numerator and denominator to preserve its exact value:
+
+```python
+from fractions import Fraction
+
+import numpy as np
+
+score = float(np.float64(1.5))
+
+ratio = Fraction(3, 7)
+saved_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+restored_ratio = Fraction(
+    saved_ratio["numerator"],
+    saved_ratio["denominator"],
+)
+```
 
 ### Blob Storage Format
 
