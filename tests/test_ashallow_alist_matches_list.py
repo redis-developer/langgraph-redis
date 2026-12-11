@@ -8,8 +8,7 @@ builds ``aget_state_history`` from ``alist``, so the async history showed
 ``values == {}`` and ``next == ()`` at a pause where the sync history shows the
 real state.
 
-alist also skipped a filter key it does not support, where ``list`` raises
-ValueError.
+Both methods also match custom metadata filters with exact equality.
 """
 
 import uuid
@@ -161,15 +160,6 @@ async def test_aget_state_history_at_a_pause(redis_url: str) -> None:
         assert history[0].next == state.next
 
 
-async def test_alist_unsupported_filter_key_raises(redis_url: str) -> None:
-    async with AsyncShallowRedisSaver.from_conn_string(redis_url) as saver:
-        await saver.asetup()
-        saved = await saver.aput(_thread_config("alist"), _checkpoint(), METADATA, {})
-
-        with pytest.raises(ValueError, match="Unsupported filter key: custom"):
-            [t async for t in saver.alist(saved, filter={"custom": "kept"})]
-
-
 # Controls: unchanged behaviour.
 
 
@@ -199,15 +189,6 @@ def test_get_state_history_at_a_pause(redis_url: str) -> None:
         assert len(history) == 1
         assert history[0].values == {"count": 1, "log": ["a"]}
         assert history[0].next == ("b",)
-
-
-def test_list_unsupported_filter_key_raises(redis_url: str) -> None:
-    with ShallowRedisSaver.from_conn_string(redis_url) as saver:
-        saver.setup()
-        saved = saver.put(_thread_config("list"), _checkpoint(), METADATA, {})
-
-        with pytest.raises(ValueError, match="Unsupported filter key: custom"):
-            list(saver.list(saved, filter={"custom": "kept"}))
 
 
 @pytest.mark.parametrize(

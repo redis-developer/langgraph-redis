@@ -4,6 +4,7 @@ import os
 import socket
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Any
 
@@ -13,6 +14,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from redisvl.redis.connection import RedisConnectionFactory
 from testcontainers.compose import DockerCompose
+from testcontainers.core.container import DockerContainer
 
 from tests.resp3_test_utils import RESP3_CLIENTS
 
@@ -121,6 +123,53 @@ def redis_container(request):
     except Exception:
         # Ignore compose stop errors
         pass
+
+
+def _wait_for_redis_cluster(
+    condition: Callable[[], Any], timeout: float = 30.0
+) -> None:
+    """Poll ``condition`` until it returns truthy, ignoring connection errors."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if condition():
+                return
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+        if time.monotonic() > deadline:
+            raise TimeoutError("condition not met")
+        time.sleep(0.2)
+
+
+@pytest.fixture(scope="module")
+def redis_cluster_port() -> Iterator[int]:
+    """A single-node Redis Cluster that owns every slot, announced on its host port."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    container = (
+        DockerContainer(os.environ.get("REDIS_IMAGE", "redis:8"))
+        .with_bind_ports(port, port)
+        .with_command(
+            f"redis-server --port {port} --cluster-enabled yes "
+            f"--cluster-announce-ip 127.0.0.1 --cluster-announce-port {port} "
+            # The bus defaults to port + 10000, which overflows for host ports
+            # above 55535, so pin it inside the container (it is never published).
+            "--cluster-port 16379 "
+            # Redis 8.12+ refuses an unauthenticated cluster bus unless told the
+            # port is trusted; this container is only reachable from localhost.
+            "--cluster-bus-port-protected-mode no --save '' --appendonly no"
+        )
+    )
+    with container:
+        with SyncRedis(host="127.0.0.1", port=port) as client:
+            _wait_for_redis_cluster(client.ping)
+            client.execute_command("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            _wait_for_redis_cluster(
+                lambda: client.cluster("info")["cluster_state"] == "ok"
+            )
+            yield port
 
 
 @pytest.fixture(scope="session")
