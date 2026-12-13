@@ -5,7 +5,9 @@ on:
     branches: [ main ]
 
 env:
-  POETRY_VERSION: "1.8.3"
+  UV_VERSION: "0.13.13"
+  # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz for UV_VERSION.
+  UV_CHECKSUM: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
 
 jobs:
   coverage:
@@ -15,21 +17,18 @@ jobs:
     - name: Check out repository
       uses: actions/checkout@v3
     
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v4
+    - name: Set up uv and Python 3.11
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
+        version: ${{ env.UV_VERSION }}
+        checksum: ${{ env.UV_CHECKSUM }}
         python-version: '3.11'
-        cache: 'pip'
-    
-    - name: Install Poetry
-      uses: snok/install-poetry@v1
-      with:
-        version: ${{ env.POETRY_VERSION }}
+        # This job holds GIST_TOKEN, so it doesn't restore a shared cache.
+        enable-cache: false
     
     - name: Install dependencies
       run: |
-        pip wheel --no-cache-dir --use-pep517 ml-dtypes
-        poetry install --all-extras
+        uv sync --locked
     
     - name: Set Redis image name
       run: |
@@ -37,8 +36,8 @@ jobs:
     
     - name: Run tests with coverage
       run: |
-        poetry run pytest --cov=langgraph --cov-report=term --cov-report=json
-        COVERAGE=$(python -c "import json; print(int(json.load(open('coverage.json'))['totals']['percent_covered']))")
+        uv run --no-sync pytest --cov=langgraph --cov-report=term --cov-report=json
+        COVERAGE=$(uv run --no-sync python -c "import json; print(int(json.load(open('coverage.json'))['totals']['percent_covered']))")
         echo "COVERAGE=${COVERAGE}" >> $GITHUB_ENV
         
         # Set color based on coverage

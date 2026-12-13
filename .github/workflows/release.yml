@@ -6,7 +6,9 @@ on:
 
 env:
   PYTHON_VERSION: "3.11"
-  POETRY_VERSION: "1.8.3"
+  UV_VERSION: "0.13.13"
+  # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz for UV_VERSION.
+  UV_CHECKSUM: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
 
 jobs:
   build:
@@ -15,18 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v4
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ env.PYTHON_VERSION }}
+          # Never restore a cache into a release build.
+          enable-cache: false
 
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: ${{ env.POETRY_VERSION }}
-
+      # .github/build-constraints.txt pins hatchling and its dependencies with hashes.
+      # To bump: echo 'hatchling==<version>' | uv pip compile - -p 3.11 \
+      #   --generate-hashes -o .github/build-constraints.txt
       - name: Build package
-        run: poetry build
+        run: uv build --build-constraints .github/build-constraints.txt --require-hashes
 
       - name: Upload build
         uses: actions/upload-artifact@v4
@@ -49,4 +53,4 @@ jobs:
           path: dist/
 
       - name: Publish package distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

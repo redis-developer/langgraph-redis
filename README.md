@@ -709,7 +709,7 @@ We welcome contributions! Here's how you can help:
 2. Install dependencies:
 
    ```bash
-   `poetry install --all-extras`
+   uv sync --locked --all-groups  # or: make install
    ```
 
 ### Available Commands

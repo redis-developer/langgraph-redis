@@ -33,7 +33,7 @@ def _get_version() -> str:
             if pyproject_path.exists():
                 with open(pyproject_path, "rb") as f:
                     data = tomllib.load(f)
-                    return data["tool"]["poetry"]["version"]
+                    return data["project"]["version"]
             current = current.parent
 
         raise RuntimeError(

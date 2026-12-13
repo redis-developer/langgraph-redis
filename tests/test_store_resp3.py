@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
+from redis.commands.search.aggregation import AggregateResult
 from redis.commands.search.query import Query
 from redisvl.exceptions import RedisSearchError
 from redisvl.query import CountQuery
@@ -86,13 +87,20 @@ def _skip_unless_raw_aggregate_replies(client: Any) -> None:
         pytest.skip("redis-py parses this client's aggregate replies itself")
 
 
+def _without_cursor_id(reply: Any) -> Any:
+    """Remove the cursor from a raw or normalized aggregate reply."""
+    if isinstance(reply, AggregateResult):
+        reply.cursor = None
+        return reply
+    return reply[0]
+
+
 def _drop_cursor_ids(index: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``index.aggregate`` return a cursored reply as a bare map, without
-    its cursor id."""
+    """Make ``index.aggregate`` return a reply without its cursor."""
     aggregate = index.aggregate
 
     def without_cursor_id(*args: Any, **kwargs: Any) -> Any:
-        return aggregate(*args, **kwargs)[0]
+        return _without_cursor_id(aggregate(*args, **kwargs))
 
     monkeypatch.setattr(index, "aggregate", without_cursor_id)
 
@@ -101,7 +109,7 @@ def _adrop_cursor_ids(index: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     aggregate = index.aggregate
 
     async def without_cursor_id(*args: Any, **kwargs: Any) -> Any:
-        return (await aggregate(*args, **kwargs))[0]
+        return _without_cursor_id(await aggregate(*args, **kwargs))
 
     monkeypatch.setattr(index, "aggregate", without_cursor_id)
 

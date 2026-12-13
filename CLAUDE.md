@@ -64,8 +64,13 @@ finally:
 ### Setup and Dependencies
 
 ```bash
-poetry install --all-extras  # Install all dependencies with poetry (from README)
+make install  # uv sync --locked --all-groups: dev and docs groups, exactly as uv.lock pins them
 ```
+
+Make targets run with `uv run --no-sync`, so they never install anything: run `make install` first. `uv sync` is exact,
+so a narrower sync (for example `uv sync --group docs`) uninstalls the other groups; run `make install` again afterwards.
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`; `make lint` fails while the lockfile
+is out of date.
 
 ### Testing
 
@@ -75,9 +80,9 @@ make test                   # Run tests with verbose output
 make test-coverage          # Run tests with coverage
 make coverage-report        # Show coverage report in terminal
 make coverage-html          # Generate HTML coverage report
-pytest tests/test_specific.py  # Run specific test file
-pytest tests/test_specific.py::test_function  # Run specific test
-pytest --run-api-tests      # Include API integration tests
+uv run --no-sync pytest tests/test_specific.py  # Run specific test file
+uv run --no-sync pytest tests/test_specific.py::test_function  # Run specific test
+uv run --no-sync pytest --run-api-tests      # Include API integration tests
 ```
 
 **Important**: Always use `make test-all` when evaluating changes to ensure all tests pass, including API integration
@@ -91,13 +96,12 @@ prefix instead; runs sharing a prefix tear down each other's Redis.
 
 ```bash
 make format          # Format code with black and isort
-make lint            # Run formatting, type checking, and other linters
+make lint            # Run formatting, type checking, and the uv.lock check
 make check-types     # Run mypy type checking
 make check           # Run both linting and tests
 make find-dead-code  # Find unused code with vulture
-poetry run check-format      # Check formatting without modifying
-poetry run check-sort-imports # Check import sorting
-poetry run check-lint        # Run all linting checks
+uv run --no-sync black --check ./langgraph                       # Check formatting without modifying
+uv run --no-sync isort ./langgraph --check-only --profile black  # Check import sorting
 ```
 
 ### Development
