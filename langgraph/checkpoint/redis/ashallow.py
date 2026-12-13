@@ -330,6 +330,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         # The matching checkpoints, newest first
         docs = await asearch_list_matches(
             self.checkpoints_index,
+            self._redis,
             combined_filter,
             [
                 "thread_id",

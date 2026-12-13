@@ -292,6 +292,7 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
         # The matching checkpoints, newest first
         docs = search_list_matches(
             self.checkpoints_index,
+            self._redis,
             combined_filter,
             [
                 "thread_id",

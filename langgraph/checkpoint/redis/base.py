@@ -49,6 +49,7 @@ from langgraph.checkpoint.redis.util import (
     to_storage_safe_str,
     unwrap_connection_errors,
 )
+from langgraph.store.redis._redisvl_compat import _to_aggregate_result
 
 from .jsonplus_redis import (
     LEGACY_JSON_TYPE,
@@ -144,8 +145,27 @@ def _list_cursor_documents(rows: List[Any], limit: Optional[int]) -> List[Docume
     return docs[:limit] if limit else docs
 
 
+def _delete_list_cursor(redis_client: Any, index_name: str, cursor_id: int) -> None:
+    """Free a list() cursor that wasn't read to its end, best effort."""
+    try:
+        redis_client.execute_command("FT.CURSOR", "DEL", index_name, cursor_id)
+    except Exception:  # noqa: BLE001
+        pass  # The cursor expires on its own after its idle timeout
+
+
+async def _adelete_list_cursor(
+    redis_client: Any, index_name: str, cursor_id: int
+) -> None:
+    """The async variant of _delete_list_cursor()."""
+    try:
+        await redis_client.execute_command("FT.CURSOR", "DEL", index_name, cursor_id)
+    except Exception:  # noqa: BLE001
+        pass  # The cursor expires on its own after its idle timeout
+
+
 def search_list_matches(
     index: SearchIndex,
+    redis_client: Any,
     filter_expression: Union[FilterExpression, str],
     return_fields: List[str],
     limit: Optional[int],
@@ -153,40 +173,60 @@ def search_list_matches(
     """The checkpoints list() yields, newest first: all matches, or the newest `limit`.
 
     One FT.SEARCH reads them, unless there are more than LIST_SEARCH_LIMIT; then
-    they are read through an FT.AGGREGATE cursor. Either way they are redis-py
-    search Documents.
+    they are read through an FT.AGGREGATE cursor, on RESP2 and RESP3 replies alike.
+    If a read fails, the cursor is deleted before the error propagates, so it
+    doesn't hold one of the index's cursors until its idle timeout. Either way
+    the matches are redis-py search Documents.
     """
     results = index.search(_list_search_query(filter_expression, return_fields, limit))
     if not _list_search_left_out_matches(results, limit):
         return results.docs
     rows: List[Any] = []
-    res = index.aggregate(_list_cursor_request(filter_expression, return_fields))
-    while True:
-        rows.extend(res.rows)
-        if not (res.cursor and res.cursor.cid):
-            return _list_cursor_documents(rows, limit)
-        res = index.aggregate(res.cursor)
+    request = _list_cursor_request(filter_expression, return_fields)
+    res = _to_aggregate_result(index.aggregate(request), request)
+    cursor_id = res.cursor.cid if res.cursor else 0
+    try:
+        while True:
+            rows.extend(res.rows)
+            if not cursor_id:
+                return _list_cursor_documents(rows, limit)
+            res = _to_aggregate_result(index.aggregate(res.cursor), res.cursor)
+            cursor_id = res.cursor.cid if res.cursor else 0
+    finally:
+        if cursor_id:
+            _delete_list_cursor(redis_client, index.name, cursor_id)
 
 
 async def asearch_list_matches(
     index: AsyncSearchIndex,
+    redis_client: Any,
     filter_expression: Union[FilterExpression, str],
     return_fields: List[str],
     limit: Optional[int],
 ) -> List[Any]:
-    """The async variant of search_list_matches()."""
+    """The async variant of search_list_matches().
+
+    A cancelled read also deletes its cursor before the cancellation propagates.
+    """
     results = await index.search(
         _list_search_query(filter_expression, return_fields, limit)
     )
     if not _list_search_left_out_matches(results, limit):
         return results.docs
     rows: List[Any] = []
-    res = await index.aggregate(_list_cursor_request(filter_expression, return_fields))
-    while True:
-        rows.extend(res.rows)
-        if not (res.cursor and res.cursor.cid):
-            return _list_cursor_documents(rows, limit)
-        res = await index.aggregate(res.cursor)
+    request = _list_cursor_request(filter_expression, return_fields)
+    res = _to_aggregate_result(await index.aggregate(request), request)
+    cursor_id = res.cursor.cid if res.cursor else 0
+    try:
+        while True:
+            rows.extend(res.rows)
+            if not cursor_id:
+                return _list_cursor_documents(rows, limit)
+            res = _to_aggregate_result(await index.aggregate(res.cursor), res.cursor)
+            cursor_id = res.cursor.cid if res.cursor else 0
+    finally:
+        if cursor_id:
+            await _adelete_list_cursor(redis_client, index.name, cursor_id)
 
 
 def expire_with_retry(

@@ -26,6 +26,17 @@ from redisvl.exceptions import RedisVLError
 
 from langgraph.checkpoint.redis import BaseRedisSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+from tests.list_history_utils import (
+    COUNT,
+    PROTOCOLS,
+    SHORT_COUNT,
+    assert_history,
+    awrite_history,
+    ids,
+    open_cursors,
+    short_cursor_reads,
+    thread_config,
+)
 
 
 @pytest.fixture
@@ -1017,3 +1028,106 @@ async def test_async_redis_saver_context_manager_after_sync_construction(
         await saver.aput(config, chk, meta, {})
         result = await saver.aget_tuple(config)
         assert result is not None
+
+
+# alist() past the FT.SEARCH limit (#260); setup shared in list_history_utils
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_alist_returns_every_checkpoint_of_a_long_thread(
+    redis_url: str, protocol: int
+) -> None:
+    client = Redis.from_url(redis_url, protocol=protocol)
+    try:
+        saver = AsyncRedisSaver(redis_client=client)
+        await saver.asetup()
+        thread_id = f"long-{uuid4()}"
+        written = await awrite_history(saver, thread_id)
+        thread = thread_config(thread_id)
+
+        assert_history([t async for t in saver.alist(thread)], written)
+        assert len([t async for t in saver.alist(None, filter={"source": "loop"})]) == (
+            COUNT
+        )
+        # A limit above the server's FT.SEARCH maximum doesn't raise
+        assert ids([t async for t in saver.alist(thread, limit=COUNT - 20)]) == (
+            written[:19:-1]
+        )
+        # A small limit stays on the single FT.SEARCH
+        assert ids([t async for t in saver.alist(thread, limit=5)]) == written[:-6:-1]
+    finally:
+        await client.aclose()
+
+
+async def test_alist_deletes_its_cursor_when_a_read_fails(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short_cursor_reads(monkeypatch)
+    async with AsyncRedisSaver.from_conn_string(redis_url) as saver:
+        thread_id = f"long-{uuid4()}"
+        written = await awrite_history(saver, thread_id, SHORT_COUNT)
+        index = saver.checkpoints_index
+        before = open_cursors(redis_url, index.name)
+
+        aggregate = index.aggregate
+        reads: List[Any] = []
+
+        async def fail_the_second_cursor_read(
+            query: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            reads.append(query)
+            if len(reads) == 3:
+                raise RedisConnectionError("connection lost while reading the cursor")
+            return await aggregate(query, *args, **kwargs)
+
+        monkeypatch.setattr(index, "aggregate", fail_the_second_cursor_read)
+        with pytest.raises(RedisConnectionError, match="while reading the cursor"):
+            [t async for t in saver.alist(thread_config(thread_id))]
+        assert len(reads) == 3  # the aggregate and two cursor reads ran
+        assert open_cursors(redis_url, index.name) == before
+
+        monkeypatch.setattr(index, "aggregate", aggregate)
+        listed = [t async for t in saver.alist(thread_config(thread_id))]
+        assert ids(listed) == written[::-1]
+
+
+async def test_alist_deletes_its_cursor_when_cancelled(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short_cursor_reads(monkeypatch)
+    async with AsyncRedisSaver.from_conn_string(redis_url) as saver:
+        thread_id = f"long-{uuid4()}"
+        written = await awrite_history(saver, thread_id, SHORT_COUNT)
+        index = saver.checkpoints_index
+        before = open_cursors(redis_url, index.name)
+
+        aggregate = index.aggregate
+        reads: List[Any] = []
+        reading = asyncio.Event()
+
+        async def hang_on_the_first_cursor_read(
+            query: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            reads.append(query)
+            if len(reads) == 2:
+                reading.set()
+                await asyncio.sleep(60)
+            return await aggregate(query, *args, **kwargs)
+
+        monkeypatch.setattr(index, "aggregate", hang_on_the_first_cursor_read)
+
+        async def list_thread() -> List[Any]:
+            return [t async for t in saver.alist(thread_config(thread_id))]
+
+        task = asyncio.create_task(list_thread())
+        await asyncio.wait_for(reading.wait(), timeout=10)
+        # The aggregate allocated a cursor that the hanging read would continue
+        assert open_cursors(redis_url, index.name) == before + 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert open_cursors(redis_url, index.name) == before
+
+        monkeypatch.setattr(index, "aggregate", aggregate)
+        listed = [t async for t in saver.alist(thread_config(thread_id))]
+        assert ids(listed) == written[::-1]
