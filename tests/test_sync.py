@@ -21,6 +21,17 @@ from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from langgraph.checkpoint.redis import BaseRedisSaver, RedisSaver
+from tests.list_history_utils import (
+    COUNT,
+    PROTOCOLS,
+    SHORT_COUNT,
+    assert_history,
+    ids,
+    open_cursors,
+    short_cursor_reads,
+    thread_config,
+    write_history,
+)
 
 
 @pytest.fixture
@@ -741,3 +752,55 @@ def test_root_graph_checkpoint(
         checkpoints = list(checkpointer.list(config))
         assert len(checkpoints) > 0
         assert checkpoints[-1].checkpoint["id"] == latest["id"]
+
+
+# list() past the FT.SEARCH limit (#260); setup shared in list_history_utils
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_list_returns_every_checkpoint_of_a_long_thread(
+    redis_url: str, protocol: int
+) -> None:
+    with Redis.from_url(redis_url, protocol=protocol) as client:
+        saver = RedisSaver(redis_client=client)
+        saver.setup()
+        thread_id = f"long-{uuid4()}"
+        written = write_history(saver, thread_id)
+        thread = thread_config(thread_id)
+
+        assert_history(list(saver.list(thread)), written)
+        assert len(list(saver.list(None, filter={"source": "loop"}))) == COUNT
+        # A limit above the server's FT.SEARCH maximum doesn't raise
+        assert ids(list(saver.list(thread, limit=COUNT - 20))) == written[:19:-1]
+        # A small limit stays on the single FT.SEARCH
+        assert ids(list(saver.list(thread, limit=5))) == written[:-6:-1]
+
+
+def test_list_deletes_its_cursor_when_a_read_fails(
+    redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short_cursor_reads(monkeypatch)
+    with RedisSaver.from_conn_string(redis_url) as saver:
+        saver.setup()
+        thread_id = f"long-{uuid4()}"
+        written = write_history(saver, thread_id, SHORT_COUNT)
+        index = saver.checkpoints_index
+        before = open_cursors(redis_url, index.name)
+
+        aggregate = index.aggregate
+        reads: List[Any] = []
+
+        def fail_the_second_cursor_read(query: Any, *args: Any, **kwargs: Any) -> Any:
+            reads.append(query)
+            if len(reads) == 3:
+                raise RedisConnectionError("connection lost while reading the cursor")
+            return aggregate(query, *args, **kwargs)
+
+        monkeypatch.setattr(index, "aggregate", fail_the_second_cursor_read)
+        with pytest.raises(RedisConnectionError, match="while reading the cursor"):
+            list(saver.list(thread_config(thread_id)))
+        assert len(reads) == 3  # the aggregate and two cursor reads ran
+        assert open_cursors(redis_url, index.name) == before
+
+        monkeypatch.setattr(index, "aggregate", aggregate)
+        assert ids(list(saver.list(thread_config(thread_id)))) == written[::-1]

@@ -16,6 +16,13 @@ from langgraph.checkpoint.redis.base import (
     CHECKPOINT_WRITE_PREFIX,
 )
 from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
+from tests.list_history_utils import (
+    COUNT,
+    PROTOCOLS,
+    assert_threads,
+    shallow_put_args,
+    thread_ids,
+)
 
 
 @pytest.fixture
@@ -642,3 +649,24 @@ def test_pr37_writes_persist_for_hitl_support(redis_url: str) -> None:
 
         finally:
             redis_client.close()
+
+
+# list() past the FT.SEARCH limit (#260); setup shared in list_history_utils
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_shallow_list_returns_the_checkpoint_of_every_thread(
+    redis_url: str, protocol: int
+) -> None:
+    with Redis.from_url(redis_url, protocol=protocol) as client:
+        saver = ShallowRedisSaver(redis_client=client)
+        saver.setup()
+        expected = thread_ids(COUNT)
+        for step, thread_id in enumerate(expected):
+            saver.put(*shallow_put_args(thread_id, step))
+
+        assert_threads(list(saver.list(None)), expected)
+        # A limit above the server's FT.SEARCH maximum doesn't raise
+        assert len(list(saver.list(None, limit=COUNT - 20))) == COUNT - 20
+        # A small limit stays on the single FT.SEARCH
+        assert len(list(saver.list(None, limit=5))) == 5
