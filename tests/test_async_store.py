@@ -739,3 +739,42 @@ async def test_async_redis_store_graceful_failure(redis_url: str, monkeypatch) -
             await store.setup()
     except Exception as e:
         assert False, f"aset_client_info did not handle failure gracefully: {e}"
+
+
+@pytest.mark.parametrize("codec", ["json", "redis-json-typed"])
+async def test_store_reads_both_json_formats(
+    vector_store: AsyncRedisStore, typed_json_record: tuple[dict, dict], codec: str
+) -> None:
+    import json
+
+    from langchain_core.messages import HumanMessage
+
+    wire, values = typed_json_record
+    expected = {
+        "text": "compatibility",
+        **(values if codec == "redis-json-typed" else wire),
+    }
+    namespace = ("compatibility",)
+    await vector_store.aput(namespace, "record", {"text": "compatibility"})
+    key = await anext(vector_store._redis.scan_iter(match="store:*"))
+    redis_json = vector_store._redis.json()
+    assert (await redis_json.get(key))["value"] == {"text": "compatibility"}
+    wrapper = {
+        "__serde_type__": codec,
+        "__serde_data__": json.dumps({"text": "compatibility", **wire}),
+    }
+    await redis_json.set(key, "$.value", wrapper)
+    assert (await vector_store.aget(namespace, "record")).value == expected
+    for query in (None, "compatibility"):
+        for filter in (None, {"text": "compatibility"}, {"text": "missing"}):
+            results = await vector_store.asearch(namespace, query=query, filter=filter)
+            assert [item.value for item in results] == (
+                [] if filter == {"text": "missing"} else [expected]
+            )
+    assert (await redis_json.get(key))["value"] == wrapper
+
+    await vector_store.aput(
+        namespace, "record", {"message": HumanMessage(content="hello")}
+    )
+    key = await anext(vector_store._redis.scan_iter(match="store:*"))
+    assert (await redis_json.get(key))["value"]["__serde_type__"] == "json"

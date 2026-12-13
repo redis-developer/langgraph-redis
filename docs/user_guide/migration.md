@@ -14,7 +14,8 @@ details, refer to the migration documents in the repository root:
 ## Migrating to 0.7.0 from 0.6.x
 
 Version 0.7.0 drops support for Python 3.10, which reached end of life in
-October 2026. The API and the format of data stored in Redis are unchanged.
+October 2026. The API is unchanged. Version 0.7.0 reads both legacy and typed
+Redis JSON records and continues to write the legacy format.
 
 ### Python Version Requirement
 
@@ -45,6 +46,23 @@ The minimum `redisvl` version is now 0.32.0 to correctly handle RESP3 search
 replies with `redis-py` 6.x. Earlier releases can break `list()`, `prune()`,
 and `delete_thread()` on RESP3 clients. If you pin `redisvl` below 0.32.0,
 raise the pin before upgrading.
+
+### Preparing for typed Redis JSON records
+
+Version 0.7.0 can read both legacy records and records tagged
+`redis-json-typed`, including checkpoint metadata, pending writes, and store
+values. It continues writing the legacy format. Reads do not rewrite records.
+
+Upgrade every worker to 0.7.0 or later before deploying 0.8.0, which enables
+typed writes. Once typed records have been written, the oldest supported
+rollback target is 0.7.0.
+
+Reader compatibility does not make legacy writes lossless: a compatibility
+worker that rewrites a typed value still has the existing serialization
+limitations. The 0.8.0 writer release addresses those limitations.
+
+We target removing legacy decoding in **1.0.0**, with migration guidance at that
+time.
 
 ## Migrating to 0.2.0 from 0.1.x
 
