@@ -11,7 +11,43 @@ details, refer to the migration documents in the repository root:
 - [`MIGRATION_0.1.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.1.0.md) -- initial migration guide
 - [`MIGRATION_0.2.0.md`](https://github.com/redis-developer/langgraph-redis/blob/main/MIGRATION_0.2.0.md) -- migration from 0.1.x to 0.2.0
 
-## Preparing for typed Redis JSON records
+## Migrating to 0.7.0 from 0.6.x
+
+Version 0.7.0 drops support for Python 3.10, which reached end of life in
+October 2026. The API is unchanged. Version 0.7.0 reads both legacy and typed
+Redis JSON records and continues to write the legacy format.
+
+### Python Version Requirement
+
+The minimum Python version increased from **3.10 to 3.11**. Verify your
+environment before upgrading:
+
+```bash
+python --version
+# Must be 3.11 or higher
+```
+
+### Dependency Updates
+
+Update your dependencies:
+
+```bash
+pip install --upgrade "langgraph-checkpoint-redis>=0.7.0"
+```
+
+The key version changes:
+
+| Package | 0.6.x | 0.7.0+ |
+|---------|-------|--------|
+| `redisvl` | `>=0.28.0` | `>=0.32.0` |
+| `python` | `>=3.10` | `>=3.11` |
+
+The minimum `redisvl` version is now 0.32.0 to correctly handle RESP3 search
+replies with `redis-py` 6.x. Earlier releases can break `list()`, `prune()`,
+and `delete_thread()` on RESP3 clients. If you pin `redisvl` below 0.32.0,
+raise the pin before upgrading.
+
+### Preparing for typed Redis JSON records
 
 Version 0.7.0 can read both legacy records and records tagged
 `redis-json-typed`, including checkpoint metadata, pending writes, and store
