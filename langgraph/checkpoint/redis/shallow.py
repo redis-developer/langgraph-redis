@@ -217,6 +217,7 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         limit: Optional[int] = None,
     ) -> Iterator[CheckpointTuple]:
         """List checkpoints from Redis."""
+        self._validate_list_limit(limit)
         # Construct the filter expression
         filter_expression = []
         if config:
@@ -234,18 +235,8 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
                     Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns)
                 )
 
-        if filter:
-            for k, v in filter.items():
-                if k == "source":
-                    filter_expression.append(Tag("source") == v)
-                elif k == "step":
-                    filter_expression.append(Num("step") == v)
-                elif k == "thread_id":
-                    filter_expression.append(Tag("thread_id") == to_storage_safe_id(v))
-                elif k == "run_id":
-                    filter_expression.append(Tag("run_id") == to_storage_safe_id(v))
-                else:
-                    raise ValueError(f"Unsupported filter key: {k}")
+        indexed_filters, metadata_filter = self._split_metadata_filters(filter)
+        filter_expression.extend(indexed_filters)
 
         if before:
             before_checkpoint_id = get_checkpoint_id(before)
@@ -263,23 +254,29 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
 
         # Get checkpoint data
         # Sort by checkpoint_id in descending order to get most recent checkpoints first
+        return_fields = [
+            "thread_id",
+            "checkpoint_ns",
+            "$.checkpoint",
+            "$.metadata",
+        ]
         query = FilterQuery(
             filter_expression=combined_filter,
-            return_fields=[
-                "thread_id",
-                "checkpoint_ns",
-                "$.checkpoint",
-                "$.metadata",
-            ],
+            return_fields=return_fields,
             num_results=limit or 10000,
             sort_by=("checkpoint_id", "DESC"),
         )
 
         # Execute the query
-        results = self.checkpoints_index.search(query)
+        if metadata_filter:
+            docs = self._search_metadata_matches(
+                combined_filter, return_fields, metadata_filter, limit
+            )
+        else:
+            docs = self.checkpoints_index.search(query).docs
 
         # Process the results
-        for doc in results.docs:
+        for doc in docs:
             thread_id = cast(str, getattr(doc, "thread_id", ""))
             checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
             checkpoint = json.loads(doc["$.checkpoint"])
