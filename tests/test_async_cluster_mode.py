@@ -230,6 +230,7 @@ async def test_async_cluster_mode_behavior_differs(
     async_cluster_store.vector_index = mock_index_cluster
     # Adding the sort field needs a real search index (see
     # test_store_reads_past_ten_results.py).
+    async_cluster_store._backfill_namespace_tags = AsyncMock()  # type: ignore[method-assign]
     async_cluster_store._ensure_sort_field = AsyncMock()  # type: ignore[method-assign]
     await async_cluster_store.setup()  # Call setup to initialize indices
 
@@ -260,6 +261,7 @@ async def test_async_cluster_mode_behavior_differs(
     async_non_cluster_store.vector_index = mock_index_non_cluster
     # Adding the sort field needs a real search index (see
     # test_store_reads_past_ten_results.py).
+    async_non_cluster_store._backfill_namespace_tags = AsyncMock()  # type: ignore[method-assign]
     async_non_cluster_store._ensure_sort_field = AsyncMock()  # type: ignore[method-assign]
     await async_non_cluster_store.setup()
 

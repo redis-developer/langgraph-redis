@@ -1,17 +1,25 @@
-"""Tests for RedisStore Redis Cluster mode functionality."""
+"""Cluster-mode behavior and real-cluster namespace cursor regressions."""
 
+import time
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from langgraph.store.base import GetOp, ListNamespacesOp, PutOp, SearchOp
 from redis import Redis
+from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 from redis.cluster import RedisCluster as SyncRedisCluster
+from redis.crc import key_slot
+from redis.exceptions import RedisClusterException, ResponseError
+from testcontainers.core.network import Network
+from testcontainers.redis import RedisContainer
 from ulid import ULID
 
 from langgraph.checkpoint.redis import RedisSaver
-from langgraph.store.redis import RedisStore
+from langgraph.store.redis import AsyncRedisStore, RedisStore
 from langgraph.store.redis.base import (
     REDIS_KEY_SEPARATOR,
     STORE_PREFIX,
@@ -161,6 +169,7 @@ def store(request):
 
     # Adding the sort field needs a real search index; that is tested against
     # Redis in test_store_reads_past_ten_results.py. Here the index has it.
+    store._backfill_namespace_tags = MagicMock()  # type: ignore[method-assign]
     store._ensure_sort_field = MagicMock()  # type: ignore[method-assign]
     store._has_sort_field = True
     store.setup()
@@ -491,3 +500,159 @@ def test_checkpoint_saver_delete_thread_behavior(checkpoint_saver):
         client._pipeline.delete.assert_called()
         # Direct delete calls should not be made
         assert len(client.delete_calls) == 0
+
+
+@pytest.fixture(scope="module")
+def cursor_cluster():
+    """Three primaries, with only client ports published outside their network."""
+    with ExitStack() as stack:
+        network = stack.enter_context(Network())
+        clients, addresses, remap = [], [], {}
+        for _ in range(3):
+            container = stack.enter_context(
+                RedisContainer("redis:8")
+                .with_network(network)
+                .with_command(
+                    "redis-server --cluster-enabled yes "
+                    "--cluster-bus-port-protected-mode no "
+                    "--cluster-config-file nodes.conf --cluster-node-timeout 5000 "
+                    '--appendonly no --save "" --bind 0.0.0.0 --protected-mode no'
+                )
+            )
+            client = stack.enter_context(
+                container.get_client(socket_connect_timeout=1, socket_timeout=5)
+            )
+            ip = container.get_wrapped_container().attrs["NetworkSettings"]["Networks"][
+                network.name
+            ]["IPAddress"]
+            clients.append(client)
+            addresses.append(ip)
+            remap[(ip, 6379)] = (
+                container.get_container_host_ip(),
+                int(container.get_exposed_port(6379)),
+            )
+        for ip in addresses[1:]:
+            clients[0].execute_command("CLUSTER", "MEET", ip, 6379)
+        for i, client in enumerate(clients):
+            client.execute_command(
+                "CLUSTER", "ADDSLOTS", *range(i * 16384 // 3, (i + 1) * 16384 // 3)
+            )
+        deadline = time.monotonic() + 30
+        while any(c.cluster("INFO")["cluster_state"] != "ok" for c in clients):
+            if time.monotonic() >= deadline:
+                pytest.fail("Disposable Redis cluster did not become ready")
+            time.sleep(0.1)
+        yield clients[0], lambda address: remap.get(tuple(address), tuple(address))
+
+
+@pytest.fixture(
+    params=[(False, 2), (True, 2), (False, 3), (True, 3)],
+    ids=["sync-resp2", "async-resp2", "sync-resp3", "async-resp3"],
+)
+async def cluster_namespace_store(cursor_cluster, request):
+    seed_client, remap = cursor_cluster
+    use_async, protocol = request.param
+    # A node-local Search index isolates client routing from distributed Search.
+    # Every item key belongs to the default primary's slot range.
+    tag = next(str(i) for i in range(1000) if key_slot(str(i).encode()) < 16384 // 3)
+    prefix = f"cursor_{uuid4().hex}:{{{tag}}}"
+    writer = RedisStore(seed_client, store_prefix=prefix)
+    writer.setup()
+    connection = seed_client.connection_pool.connection_kwargs
+    options = dict(
+        host=connection["host"],
+        port=connection["port"],
+        address_remap=remap,
+        protocol=protocol,
+        dynamic_startup_nodes=False,
+    )
+    async with AsyncExitStack() as stack:
+        if use_async:
+            client = await stack.enter_async_context(AsyncRedisCluster(**options))
+            reader = await stack.enter_async_context(
+                AsyncRedisStore(redis_client=client, store_prefix=prefix)
+            )
+        else:
+            client = stack.enter_context(SyncRedisCluster(**options))
+            reader = RedisStore(client, store_prefix=prefix)
+        client.set_default_node(
+            client.get_node(host=connection["host"], port=connection["port"])
+        )
+        if protocol == 3:
+            # RedisVL 0.31 cannot parse cluster RESP3 FT.INFO. The RESP2
+            # bootstrap validated the real index; exercise cursor replies here.
+            reader._namespace_schema_ready = writer._namespace_schema_ready
+            reader._has_sort_field = writer._has_sort_field
+        try:
+            yield reader, writer
+        finally:
+            seed_client.execute_command("FT.DROPINDEX", prefix, "DD")
+
+
+@pytest.mark.parametrize("count", [1000, 1001])
+async def test_namespace_cursors_stay_on_the_originating_cluster_node(
+    cluster_namespace_store, count, monkeypatch
+):
+    reader, writer = cluster_namespace_store
+    wanted = [("carol", label, "docs") for label in ("aa", "bb", "cc")]
+    writer.batch(
+        [
+            PutOp(("carol", "noise", "other"), f"peer{i}", {"v": i})
+            for i in range(count - 3)
+        ]
+        + [PutOp(ns, "wanted", {"v": "wanted"}) for ns in wanted]
+    )
+    client = reader._redis
+    origin = client.get_default_node()
+    other = next(node for node in client.get_nodes() if node.name != origin.name)
+    select_node = reader._namespace_cursor_node
+
+    def select_then_change_default():
+        node = select_node()
+        client.set_default_node(other)
+        return node
+
+    monkeypatch.setattr(reader, "_namespace_cursor_node", select_then_change_default)
+    assert await reader.alist_namespaces(suffix=("docs",)) == wanted
+
+
+@pytest.mark.parametrize(
+    "cleanup_fails", [False, True], ids=["deleted", "delete-fails"]
+)
+async def test_namespace_cursor_cleanup_preserves_cluster_read_failure(
+    cluster_namespace_store, cleanup_fails
+):
+    reader, writer = cluster_namespace_store
+    writer.batch([PutOp(("carol", "docs"), f"k{i}", {"v": i}) for i in range(1001)])
+    client = reader._redis
+    cleanup_attempts = []
+
+    def inject_failure(*args, **kwargs):
+        if args[:2] == ("FT.CURSOR", "READ"):
+            raise ResponseError("forced cursor read failure")
+        if args[:2] == ("FT.CURSOR", "DEL"):
+            cleanup_attempts.append(args[3])
+            if cleanup_fails:
+                raise RedisClusterException("forced cleanup failure")
+        return DEFAULT
+
+    with patch.object(
+        client,
+        "execute_command",
+        wraps=client.execute_command,
+        side_effect=inject_failure,
+    ):
+        with pytest.raises(ResponseError, match="forced cursor read failure"):
+            await reader.alist_namespaces(suffix=("docs",))
+    assert len(cleanup_attempts) == 1
+    cursor_id = cleanup_attempts[0]
+    if cleanup_fails:
+        # Release the real cursor after the simulated deletion failure.
+        writer._redis.execute_command(
+            "FT.CURSOR", "DEL", writer.store_index.name, cursor_id
+        )
+    else:
+        with pytest.raises(ResponseError, match="(?i)cursor.*not found"):
+            writer._redis.execute_command(
+                "FT.CURSOR", "READ", writer.store_index.name, cursor_id
+            )
