@@ -49,7 +49,10 @@ from redisvl.redis.connection import (
 from redisvl.schema import IndexSchema, validate_object
 from redisvl.utils.token_escaper import TokenEscaper
 
-from langgraph.checkpoint.redis.jsonplus_redis import JsonPlusRedisSerializer
+from langgraph.checkpoint.redis.jsonplus_redis import (
+    JSON_TYPES,
+    JsonPlusRedisSerializer,
+)
 
 from ._redisvl_compat import _tag_escaper
 from .token_unescaper import TokenUnescaper
@@ -759,8 +762,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
         - If the value contains complex objects (HumanMessage, etc.), it uses
           the serde wrapper format with __serde_type__ and __serde_data__ keys
 
-        Note: Values containing LangChain messages will be wrapped in a serde format,
-        which means filters on nested fields won't work for such values.
+        Search filters operate on deserialized values, including wrapped values.
 
         Args:
             value: The value to serialize (can contain HumanMessage, AIMessage, etc.)
@@ -822,7 +824,7 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
 
             try:
                 # Convert back to bytes based on type
-                if type_str == "json":
+                if type_str in JSON_TYPES:
                     data_bytes = data_str.encode("utf-8")
                 else:
                     # bytes, bytearray, msgpack types are hex-encoded

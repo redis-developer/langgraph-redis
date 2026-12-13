@@ -28,7 +28,7 @@ def test_version_matches_pyproject():
 
     with open(pyproject_path, "rb") as f:
         data = tomllib.load(f)
-        expected_version = data["tool"]["poetry"]["version"]
+        expected_version = data["project"]["version"]
 
     # Import and check version
     from langgraph.checkpoint.redis.version import __version__
