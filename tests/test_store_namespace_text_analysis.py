@@ -24,9 +24,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncIterator, Iterator
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
-from langgraph.store.base import GetOp
+from langgraph.store.base import GetOp, PutOp
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -35,6 +36,7 @@ from redisvl.index import SearchIndex
 from testcontainers.redis import RedisContainer
 
 from langgraph.store.redis import AsyncRedisStore, RedisStore
+from langgraph.store.redis.base import STORE_SORT_FIELD
 from tests.embed_test_utils import CharacterEmbeddings
 
 STOPWORDS = ["a", "an", "the", "is", "of", "and", "to", "in"]
@@ -63,11 +65,10 @@ def own_redis_url(redis8_container: RedisContainer) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _clean_redis(own_redis_url: str) -> Iterator[None]:
-    client = Redis.from_url(own_redis_url)
-    client.flushall()
-    yield
-    client.close()
+def cleanup_client(own_redis_url: str) -> Iterator[Redis]:
+    with Redis.from_url(own_redis_url) as client:
+        client.flushall()
+        yield client
 
 
 @pytest.fixture
@@ -238,11 +239,14 @@ def test_vector_search_in_stopword_namespace(own_redis_url: str) -> None:
 def test_setup_migrates_legacy_index_and_keeps_documents(own_redis_url: str) -> None:
     _create_legacy_store_index(own_redis_url)
     with RedisStore.from_conn_string(own_redis_url) as s:
-        # Written under the legacy index, before this version's setup() runs.
-        # ("a",) goes first: under the legacy index its pre-delete would
-        # remove k0 from every namespace.
-        s.put(("a",), "k0", {"owner": "a"})
+        # Writes before the upgrade must preserve peers even when a stopword
+        # clause disappears from the legacy index's cleanup query.
         s.put(("users",), "k0", {"owner": "users"})
+        s.put(("a",), "k0", {"owner": "a"})
+        assert s.get(("users",), "k0").value == {"owner": "users"}
+        s.delete(("a",), "k0")
+        assert s.get(("users",), "k0").value == {"owner": "users"}
+        s.put(("a",), "k0", {"owner": "a"})
         assert s.get(("a",), "k0") is None
 
         s.setup()
@@ -509,11 +513,12 @@ async def test_async_setup_migrates_legacy_index_and_keeps_documents(
     _create_legacy_store_index(own_redis_url)
     # Not from_conn_string(): that runs setup() on entry.
     async with AsyncRedisStore(own_redis_url) as s:
-        # Written under the legacy index, before this version's setup() runs.
-        # ("a",) goes first: under the legacy index its pre-delete would
-        # remove k0 from every namespace.
-        await s.aput(("a",), "k0", {"owner": "a"})
         await s.aput(("users",), "k0", {"owner": "users"})
+        await s.aput(("a",), "k0", {"owner": "a"})
+        assert (await s.aget(("users",), "k0")).value == {"owner": "users"}
+        await s.adelete(("a",), "k0")
+        assert (await s.aget(("users",), "k0")).value == {"owner": "users"}
+        await s.aput(("a",), "k0", {"owner": "a"})
         assert await s.aget(("a",), "k0") is None
 
         await s.setup()
@@ -667,3 +672,98 @@ async def test_async_delayed_upgrader_does_not_drop_an_index_another_process_reb
         assert stale_reads, "the delayed process never read the legacy index"
         delete.assert_not_called()
         assert (await other.aget(("users",), "k0")).value == {"i": 0}
+
+
+@pytest.fixture(
+    params=[
+        (RedisStore, False),
+        (RedisStore, True),
+        (AsyncRedisStore, False),
+        (AsyncRedisStore, True),
+    ],
+    ids=["sync-plain", "sync-vector", "async-plain", "async-vector"],
+)
+async def cleanup_store(
+    request: pytest.FixtureRequest, own_redis_url: str
+) -> AsyncIterator[RedisStore | AsyncRedisStore]:
+    store_type, vector = request.param
+    config = {"index": _vector_index_config()} if vector else {}
+    # RedisStore's async API delegates to its synchronous batch implementation.
+    if store_type is RedisStore:
+        with RedisStore.from_conn_string(own_redis_url, **config) as s:
+            s.setup()
+            yield s
+    else:
+        async with AsyncRedisStore.from_conn_string(own_redis_url, **config) as s:
+            yield s
+
+
+def _cleanup_keys(
+    client: Redis, store: RedisStore | AsyncRedisStore
+) -> dict[str, list[Any]]:
+    prefixes = [store.store_prefix]
+    if store.index_config:
+        prefixes.append(store.vector_prefix)
+    return {prefix: list(client.scan_iter(prefix + ":*")) for prefix in prefixes}
+
+
+@pytest.mark.parametrize(
+    ("existing", "delete"),
+    [
+        pytest.param(False, False, id="put"),
+        pytest.param(True, False, id="update"),
+        pytest.param(False, True, id="delete-missing"),
+        pytest.param(True, True, id="delete-existing"),
+    ],
+)
+async def test_cleanup_preserves_case_distinct_namespaces(
+    cleanup_store: RedisStore | AsyncRedisStore,
+    cleanup_client: Redis,
+    existing: bool,
+    delete: bool,
+) -> None:
+    s = cleanup_store
+    expected = {"Alice": {"text": "control"}}
+    ops = [PutOp(("Alice",), "shared", expected["Alice"])]
+    if existing:
+        ops.append(PutOp(("alice",), "shared", {"text": "old"}))
+    # Seed the peers together so this also reproduces against the old cleanup.
+    await s.abatch(ops)
+    if delete:
+        await s.adelete(("alice",), "shared")
+    else:
+        expected["alice"] = {"text": "new"}
+        await s.aput(("alice",), "shared", expected["alice"])
+
+    keys = _cleanup_keys(cleanup_client, s)
+    assert all(len(group) == len(expected) for group in keys.values())
+    # Inspect stored data directly: exact-namespace GET handling is a separate fix.
+    rows = cleanup_client.json().mget(keys[s.store_prefix], ".")
+    assert {row["prefix"]: row["value"] for row in rows} == expected
+
+
+@pytest.mark.parametrize("delete", [False, True], ids=["update", "delete"])
+async def test_cleanup_removes_all_stale_duplicates(
+    cleanup_store: RedisStore | AsyncRedisStore,
+    cleanup_client: Redis,
+    delete: bool,
+) -> None:
+    s = cleanup_store
+    await s.aput(("duplicates",), "shared", {"text": "old"})
+    # Twenty-five documents exceed both of the old 10-hit cleanup passes.
+    for prefix, keys in _cleanup_keys(cleanup_client, s).items():
+        document = cleanup_client.json().get(keys[0])
+        for _ in range(24):
+            doc_id = uuid4().hex
+            if prefix == s.store_prefix:
+                document[STORE_SORT_FIELD] = doc_id
+            cleanup_client.json().set(prefix + ":" + doc_id, "$", document)
+
+    if delete:
+        await s.adelete(("duplicates",), "shared")
+    else:
+        await s.aput(("duplicates",), "shared", {"text": "new"})
+    assert all(
+        len(keys) == (0 if delete else 1)
+        for keys in _cleanup_keys(cleanup_client, s).values()
+    )
