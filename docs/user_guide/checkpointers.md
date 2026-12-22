@@ -115,18 +115,82 @@ for ct in saver.list(config, filter={"source": "loop", "step": 3}):
 saver.delete_thread("thread-1")
 ```
 
-**prune** -- Keep only recent checkpoints to manage storage:
+**prune** -- Keep recent checkpoints and their required history to manage storage:
 
 ```python
-# Keep only the latest checkpoint per namespace
+# Request the latest checkpoint per namespace, plus any required ancestors
 saver.prune(["thread-1", "thread-2"])
 
-# Keep the last 5 checkpoints per namespace
+# Request the last 5 checkpoints per namespace, plus any required ancestors
 saver.prune(["thread-1"], keep_last=5)
 
 # Delete all checkpoints for the given threads
 saver.prune(["thread-1"], strategy="delete")
 ```
+
+Pass thread IDs in a non-empty sequence, even when pruning one thread. Use a
+non-negative integer for `keep_last`.
+
+#### DeltaChannel retention
+
+`DeltaChannel` values can depend on snapshots and writes stored in ancestor
+checkpoints. Pruning preserves those dependencies for **every checkpoint that
+remains**, including ancestors kept to reconstruct other checkpoints. These
+support checkpoints remain visible in history and can still be inspected or
+resumed with their complete state.
+
+As a result, `keep_last` specifies the recent checkpoint window to retain; it is
+**not a strict limit on stored checkpoints or Redis memory**. Channels that
+snapshot at different steps can require the entire chain to remain. For example,
+channels snapshotting every 2 and 3 updates may need the history before either
+channel's most recent snapshot to reconstruct an intermediate checkpoint. Older
+history can be removed once the retained checkpoints and their support ancestors
+can all be reconstructed from later stored values.
+
+`strategy="delete"` and `keep_last=0` bypass dependency preservation and remove
+the selected history. Only `"keep_latest"` and `"delete"` are valid strategies;
+an explicit `keep_last` overrides either valid strategy.
+
+#### Search limits and expiration
+
+Prune only inactive threads: checkpoint creation, updates, and other pruning calls
+for those threads must be paused until pruning finishes. The search inventory and
+deletions are not atomic with concurrent writers.
+
+Pruning deletes only what its searches return. It is not atomic, and it does
+not read or change server configuration, so it works on Redis Cloud and Redis
+Software without `FT.CONFIG` permission. Each search runs without a query
+timeout (`TIMEOUT 0`), because a search that times out under Search's default
+`search-on-timeout` policy (`RETURN`) reports a partial set whose total matches
+its returned count. If the policy is `FAIL`, a search that still times out
+raises before anything is deleted from the affected thread; retry the call.
+
+Known limitation: Redis 8.10 and later caps every query's timeout, including
+`TIMEOUT 0`, at `search-_max-foreground-timeout-limit` (60 seconds by default)
+when `search-workers` is 0. A prune search cut short by that cap returns a
+partial result that pruning cannot detect. Keep the cap above the time a
+thread's largest search needs, or enable `search-workers`.
+
+`max_results` defaults to 10,000 and limits each checkpoint search across a
+thread's namespaces and each write-cleanup search. If it truncates a checkpoint
+or write search, `prune` raises `ValueError` before deleting anything from the
+affected thread. Increase `max_results` and retry. It cannot exceed the server's
+`search-max-search-results` (10,000 on Redis Stack and on Redis Cloud Free and
+Fixed plans); asking for more raises before anything is deleted. This parameter
+is not a deletion batch size or a cursor for incremental pruning, and it does
+not limit dependency-walk reads.
+
+Completeness checks apply per thread: if a later thread in the same call
+fails, previously processed threads are not rolled back.
+
+Write cleanup uses the full checkpoint identity: thread ID, namespace, and
+checkpoint ID. Reusing a checkpoint ID in another namespace does not remove that
+namespace's pending writes.
+
+Pruning does not refresh TTLs, even with `refresh_on_read=True`. Dependency
+preservation assumes the required checkpoints and writes are still present; it
+cannot restore history that has already expired or been deleted. Cycles in
+required ancestry raise `ValueError` before pruning deletes keys for that thread.
 
 ## AsyncRedisSaver
 
@@ -213,6 +277,9 @@ async for ct in saver.alist(config, limit=10):
 
 # Save writes
 await saver.aput_writes(config, writes, task_id)
+
+# Prune with the same dependency-retention rules as the synchronous saver
+await saver.aprune(["thread-1"], keep_last=5)
 ```
 
 ## Using with LangGraph compile()

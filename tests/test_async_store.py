@@ -2,7 +2,9 @@
 
 import asyncio
 import time
-from typing import AsyncIterator
+from concurrent.futures import Future
+from threading import Thread
+from typing import AsyncIterator, Callable, TypeVar
 from uuid import uuid4
 
 import pytest
@@ -71,6 +73,74 @@ async def vector_store(
         await store.start_ttl_sweeper()
         yield store
         await store.stop_ttl_sweeper()
+
+
+_T = TypeVar("_T")
+
+
+async def _run_batch_worker(call: Callable[[], _T]) -> _T:
+    result: Future[_T] = Future()
+    result.set_running_or_notify_cancel()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except Exception as exc:
+            result.set_exception(exc)
+
+    # A dispatch regression can leave batch() blocked indefinitely. Keep the
+    # worker off the default executor so teardown never waits for it.
+    Thread(target=run, daemon=True).start()
+    return await asyncio.wait_for(asyncio.wrap_future(result), timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_has_loop", [False, True], ids=["thread", "other-loop"])
+async def test_batch_dispatches_to_store_loop(
+    store: AsyncRedisStore, caller_has_loop: bool
+) -> None:
+    namespace = ("batch_thread", uuid4().hex)
+    value = {"value": 1}
+
+    def put_then_get() -> Item:
+        assert store.batch([PutOp(namespace, "key", value)]) == [None]
+        item = store.batch([GetOp(namespace, "key")])[0]
+        assert isinstance(item, Item)
+        return item
+
+    async def call_from_loop() -> Item:
+        return put_then_get()
+
+    worker = (
+        (lambda: asyncio.run(call_from_loop())) if caller_has_loop else put_then_get
+    )
+    item = await _run_batch_worker(worker)
+
+    assert item.value == value
+    stored = await store.aget(namespace, "key")
+    assert stored is not None and stored.value == value
+
+
+@pytest.mark.asyncio
+async def test_batch_rejects_store_loop(store: AsyncRedisStore) -> None:
+    with pytest.raises(asyncio.InvalidStateError):
+        store.batch([])
+
+
+@pytest.mark.asyncio
+async def test_batch_uses_existing_index_without_setup(
+    store: AsyncRedisStore, redis_url: str
+) -> None:
+    namespace = ("batch_existing_index", uuid4().hex)
+    await store.aput(namespace, "key", {"value": 1})
+
+    async with AsyncRedisStore(redis_url=redis_url) as direct_store:
+        items = await _run_batch_worker(
+            lambda: direct_store.batch([GetOp(namespace, "key")])
+        )
+
+    assert isinstance(items[0], Item)
+    assert items[0].value == {"value": 1}
 
 
 @pytest.mark.asyncio
@@ -739,3 +809,42 @@ async def test_async_redis_store_graceful_failure(redis_url: str, monkeypatch) -
             await store.setup()
     except Exception as e:
         assert False, f"aset_client_info did not handle failure gracefully: {e}"
+
+
+@pytest.mark.parametrize("codec", ["json", "redis-json-typed"])
+async def test_store_reads_both_json_formats(
+    vector_store: AsyncRedisStore, typed_json_record: tuple[dict, dict], codec: str
+) -> None:
+    import json
+
+    from langchain_core.messages import HumanMessage
+
+    wire, values = typed_json_record
+    expected = {
+        "text": "compatibility",
+        **(values if codec == "redis-json-typed" else wire),
+    }
+    namespace = ("compatibility",)
+    await vector_store.aput(namespace, "record", {"text": "compatibility"})
+    key = await anext(vector_store._redis.scan_iter(match="store:*"))
+    redis_json = vector_store._redis.json()
+    assert (await redis_json.get(key))["value"] == {"text": "compatibility"}
+    wrapper = {
+        "__serde_type__": codec,
+        "__serde_data__": json.dumps({"text": "compatibility", **wire}),
+    }
+    await redis_json.set(key, "$.value", wrapper)
+    assert (await vector_store.aget(namespace, "record")).value == expected
+    for query in (None, "compatibility"):
+        for filter in (None, {"text": "compatibility"}, {"text": "missing"}):
+            results = await vector_store.asearch(namespace, query=query, filter=filter)
+            assert [item.value for item in results] == (
+                [] if filter == {"text": "missing"} else [expected]
+            )
+    assert (await redis_json.get(key))["value"] == wrapper
+
+    await vector_store.aput(
+        namespace, "record", {"message": HumanMessage(content="hello")}
+    )
+    key = await anext(vector_store._redis.scan_iter(match="store:*"))
+    assert (await redis_json.get(key))["value"]["__serde_type__"] == "json"

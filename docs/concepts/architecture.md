@@ -69,6 +69,17 @@ Both checkpoints and stores define their RediSearch index schemas as structured 
 
 Indexes are created lazily via `setup()` with `overwrite=False`, so they are safe to call on every application startup. The `redisvl` library handles index creation and query building from these schemas.
 
+Store and vector indexes use two case-sensitive TAG fields for namespace reads:
+
+- **`namespace_exact`** encodes the complete namespace for exact lookups.
+- **`namespace_prefixes`** contains the encoded namespace and all its ancestors for prefix filtering before ranking or pagination.
+
+Each label is encoded as UTF-8 hex, with periods separating labels and commas separating ancestor paths. This preserves case, label boundaries, punctuation, and whitespace without applying TEXT tokenization. For example, `("user",)` and `("User",)` are distinct, and searching under `("user",)` does not match `("users",)`.
+
+The TEXT field `prefix` remains for cleanup queries and namespace reconstruction, with `STOPWORDS 0` and `NOSTEM`. Suffix and wildcard namespace listings use aggregation cursors to retrieve candidates, then match whole labels before applying pagination; `*` matches one label.
+
+When `setup()` finds an outdated namespace schema, it backfills the TAG fields on existing items and vectors, drops only the index definition, recreates it, and waits for indexing. Stored items, vectors, and TTLs are preserved. Pause writers during this migration and upgrade all writers before resuming. See [Upgrading Existing Stores](../user_guide/stores.md#upgrading-existing-stores).
+
 ## Redis Key Patterns
 
 Every Redis key follows a deterministic pattern built from the data it represents:

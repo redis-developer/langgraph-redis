@@ -37,7 +37,7 @@ async def test_async_store_builds_async_indexes_only(redis_url: str) -> None:
     assert store.store_index.name == "kind_a"
     assert store.vector_index.name == "kind_av"
     assert store.vector_schema is not None
-    assert store.vector_schema["fields"][3]["attrs"]["dims"] == 4
+    assert store.vector_index.schema.fields["embedding"].attrs.dims == 4
 
 
 @pytest.mark.asyncio

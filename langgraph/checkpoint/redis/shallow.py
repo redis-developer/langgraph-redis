@@ -226,7 +226,10 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
             )
             if run_id := config["configurable"].get("run_id"):
                 filter_expression.append(Tag("run_id") == to_storage_safe_id(run_id))
-            if checkpoint_ns := config["configurable"].get("checkpoint_ns"):
+            # An empty string is the root namespace and is filtered on like any
+            # other; only a config with no `checkpoint_ns` lists every namespace.
+            checkpoint_ns = config["configurable"].get("checkpoint_ns")
+            if checkpoint_ns is not None:
                 filter_expression.append(
                     Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns)
                 )
@@ -278,13 +281,15 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         # Process the results
         for doc in results.docs:
             thread_id = cast(str, getattr(doc, "thread_id", ""))
-            checkpoint_ns = cast(str, getattr(doc, "checkpoint_ns", ""))
+            checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
             checkpoint = json.loads(doc["$.checkpoint"])
 
             # Extract channel values from the checkpoint (they're stored inline)
             channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
             # Deserialize them since they're stored in serialized form
-            channel_values = self._deserialize_channel_values(channel_values)
+            channel_values = self._deserialize_channel_values(
+                channel_values, type_=self._codec_type(checkpoint)
+            )
 
             # Parse metadata
             raw_metadata = getattr(doc, "$.metadata", "{}")
@@ -302,6 +307,7 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
                 for k, v in metadata_dict.items()
             }
             metadata = cast(CheckpointMetadata, sanitized_metadata)
+            metadata = self._load_metadata(metadata, type_=self._codec_type(checkpoint))
 
             # Load checkpoint with inline channel values
             checkpoint_param = self._load_checkpoint(
@@ -359,7 +365,9 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         # Extract channel values from the checkpoint (they're stored inline)
         channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
         # Deserialize them since they're stored in serialized form
-        channel_values = self._deserialize_channel_values(channel_values)
+        channel_values = self._deserialize_channel_values(
+            channel_values, type_=self._codec_type(checkpoint)
+        )
 
         # Parse metadata
         metadata = checkpoint_data.get("metadata", {})
@@ -395,7 +403,9 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
                 }
             },
             checkpoint=checkpoint_param,
-            metadata=cast(CheckpointMetadata, sanitized_metadata),
+            metadata=self._load_metadata(
+                sanitized_metadata, type_=self._codec_type(checkpoint)
+            ),
             parent_config=None,
             pending_writes=pending_writes,
         )
@@ -574,17 +584,20 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
             return {}
 
         # checkpoint_data[0] is already a deserialized dict
-        checkpoint = (
-            checkpoint_data[0] if isinstance(checkpoint_data, list) else checkpoint_data
+        checkpoint = cast(
+            dict[str, Any],
+            (
+                checkpoint_data[0]
+                if isinstance(checkpoint_data, list)
+                else checkpoint_data
+            ),
         )
         channel_values = checkpoint.get("channel_values", {})
 
         # Deserialize channel values since they're stored in serialized form
-        # Cast to dict[str, Any] as we know this is the correct type from checkpoint structure
-        from typing import cast
-
         return self._deserialize_channel_values(
-            cast(dict[str, Any], channel_values) if channel_values else {}
+            channel_values,
+            type_=self._codec_type(checkpoint),
         )
 
     def _load_pending_sends(
@@ -778,25 +791,18 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         all checkpoints for each thread (equivalent to ``delete_thread``).
 
         Args:
-            thread_ids: Thread IDs to prune.
+            thread_ids: Non-empty sequence of thread IDs to prune.
             strategy: Pruning strategy.  ``"keep_latest"`` is a no-op for
                 shallow savers (default).  ``"delete"`` removes all.
-            keep_last: Optional override.  Any value >= 1 is a no-op.
+            keep_last: Optional integer override.  Any value >= 1 is a no-op.
                 Pass ``0`` to delete all.
+
+        Raises:
+            ValueError: If ``thread_ids`` is a bare string or empty, ``keep_last``
+                is not a non-negative integer, or ``strategy`` is not
+                ``"keep_latest"`` or ``"delete"`` (even with ``keep_last``).
         """
-        # Resolve keep_last from strategy if not explicitly provided
-        if keep_last is None:
-            if strategy == "delete":
-                keep_last = 0
-            else:
-                keep_last = 1
-
-        # Validate input
-        if not thread_ids:
-            raise ValueError("``thread_ids`` must be a non-empty sequence")
-
-        if keep_last < 0:
-            raise ValueError(f"``keep_last`` must be >= 0, got {keep_last}")
+        keep_last = self._resolve_prune_keep_last(thread_ids, strategy, keep_last)
 
         if keep_last >= 1:
             return

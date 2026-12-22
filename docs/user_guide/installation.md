@@ -15,6 +15,12 @@ Install from PyPI using pip:
 pip install langgraph-checkpoint-redis
 ```
 
+Or using uv:
+
+```bash
+uv add langgraph-checkpoint-redis
+```
+
 Or using Poetry:
 
 ```bash
@@ -94,11 +100,11 @@ print("All required modules are available.")
 
 ## Python Version
 
-The library requires **Python 3.10 or higher**. Verify your Python version:
+The library supports **Python 3.11 through 3.15**. Verify your Python version:
 
 ```bash
 python --version
-# Should show 3.10.x or higher
+# Should show 3.11.x through 3.15.x
 ```
 
 ## Next Steps

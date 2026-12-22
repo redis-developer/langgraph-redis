@@ -36,6 +36,7 @@ from langgraph.checkpoint.redis.base import (
 )
 from langgraph.checkpoint.redis.util import (
     checkpoint_id_timestamp,
+    from_storage_safe_str,
     to_storage_safe_id,
     to_storage_safe_str,
     unwrap_connection_errors,
@@ -216,7 +217,9 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
             checkpoint_data = {
                 "thread_id": thread_id,
                 "run_id": to_storage_safe_id(run_id) if run_id else "",
-                "checkpoint_ns": checkpoint_ns,
+                # Stored like ShallowRedisSaver does, so the root namespace ("") can be
+                # filtered on: an empty tag value cannot be searched.
+                "checkpoint_ns": to_storage_safe_str(checkpoint_ns),
                 "checkpoint_id": checkpoint["id"],
                 "checkpoint_ts": checkpoint_ts,
                 "checkpoint": self._dump_checkpoint(copy),
@@ -289,7 +292,10 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
             )
             if run_id := config["configurable"].get("run_id"):
                 query_filter.append(Tag("run_id") == to_storage_safe_id(run_id))
-            if checkpoint_ns := config["configurable"].get("checkpoint_ns"):
+            # An empty string is the root namespace and is filtered on like any
+            # other; only a config with no `checkpoint_ns` lists every namespace.
+            checkpoint_ns = config["configurable"].get("checkpoint_ns")
+            if checkpoint_ns is not None:
                 query_filter.append(
                     Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns)
                 )
@@ -336,12 +342,14 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         results = await self.checkpoints_index.search(query)
         for doc in results.docs:
             thread_id = cast(str, getattr(doc, "thread_id", ""))
-            checkpoint_ns = cast(str, getattr(doc, "checkpoint_ns", ""))
+            checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
 
             # Channel values are stored inline in the checkpoint, as list() reads them
             checkpoint = json.loads(doc["$.checkpoint"])
             channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
-            channel_values = self._deserialize_channel_values(channel_values)
+            channel_values = self._deserialize_channel_values(
+                channel_values, type_=self._codec_type(checkpoint)
+            )
 
             # aput stores the metadata as a JSON string
             metadata = json.loads(getattr(doc, "$.metadata", "{}"))
@@ -373,7 +381,9 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
                     }
                 },
                 checkpoint=checkpoint_param,
-                metadata=cast(CheckpointMetadata, sanitized_metadata),
+                metadata=self._load_metadata(
+                    sanitized_metadata, type_=self._codec_type(checkpoint)
+                ),
                 parent_config=None,
                 pending_writes=pending_writes,
             )
@@ -409,7 +419,9 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         # NO NEED TO CALL aget_channel_values - we already have the data!
         channel_values: Dict[str, Any] = checkpoint.get("channel_values", {})
         # Deserialize them since they're stored in serialized form
-        channel_values = self._deserialize_channel_values(channel_values)
+        channel_values = self._deserialize_channel_values(
+            channel_values, type_=self._codec_type(checkpoint)
+        )
 
         # Parse metadata
         metadata = full_checkpoint_data.get("metadata", {})
@@ -448,7 +460,9 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         return CheckpointTuple(
             config=config_param,
             checkpoint=checkpoint_param,
-            metadata=cast(CheckpointMetadata, sanitized_metadata),
+            metadata=self._load_metadata(
+                sanitized_metadata, type_=self._codec_type(checkpoint)
+            ),
             parent_config=None,
             pending_writes=pending_writes,
         )
@@ -491,7 +505,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
                 type_, blob = self.serde.dumps_typed(value)
                 write_obj = {
                     "thread_id": thread_id,
-                    "checkpoint_ns": checkpoint_ns,
+                    "checkpoint_ns": to_storage_safe_str(checkpoint_ns),
                     "checkpoint_id": checkpoint_id,
                     "task_id": task_id,
                     "task_path": task_path,
@@ -580,13 +594,20 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
             return {}
 
         # checkpoint_data[0] is already a deserialized dict
-        checkpoint = (
-            checkpoint_data[0] if isinstance(checkpoint_data, list) else checkpoint_data
+        checkpoint = cast(
+            dict[str, Any],
+            (
+                checkpoint_data[0]
+                if isinstance(checkpoint_data, list)
+                else checkpoint_data
+            ),
         )
         channel_values = checkpoint.get("channel_values", {})
 
         # Deserialize channel values since they're stored in serialized form
-        return self._deserialize_channel_values(channel_values)
+        return self._deserialize_channel_values(
+            channel_values, type_=self._codec_type(checkpoint)
+        )
 
     async def _aload_pending_sends(
         self,
@@ -915,7 +936,8 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         checkpoint_namespaces = set()
 
         for doc in checkpoint_results.docs:
-            checkpoint_ns = getattr(doc, "checkpoint_ns", "")
+            # The key builders take the raw namespace
+            checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
             # Collect namespaces to clean write_keys_zset later
             checkpoint_namespaces.add(checkpoint_ns)
 
@@ -934,7 +956,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
             checkpoint_writes_query
         )
         for doc in checkpoint_writes_results.docs:
-            checkpoint_ns = getattr(doc, "checkpoint_ns", "")
+            checkpoint_ns = from_storage_safe_str(getattr(doc, "checkpoint_ns", ""))
             checkpoint_id = getattr(doc, "checkpoint_id", "")
             task_id = getattr(doc, "task_id", "")
             idx = getattr(doc, "idx", 0)
@@ -970,25 +992,18 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         all checkpoints for each thread (equivalent to ``adelete_thread``).
 
         Args:
-            thread_ids: Thread IDs to prune.
+            thread_ids: Non-empty sequence of thread IDs to prune.
             strategy: Pruning strategy.  ``"keep_latest"`` is a no-op for
                 shallow savers (default).  ``"delete"`` removes all.
-            keep_last: Optional override.  Any value >= 1 is a no-op.
+            keep_last: Optional integer override.  Any value >= 1 is a no-op.
                 Pass ``0`` to delete all.
+
+        Raises:
+            ValueError: If ``thread_ids`` is a bare string or empty, ``keep_last``
+                is not a non-negative integer, or ``strategy`` is not
+                ``"keep_latest"`` or ``"delete"`` (even with ``keep_last``).
         """
-        # Resolve keep_last from strategy if not explicitly provided
-        if keep_last is None:
-            if strategy == "delete":
-                keep_last = 0
-            else:
-                keep_last = 1
-
-        # Validate input
-        if not thread_ids:
-            raise ValueError("``thread_ids`` must be a non-empty sequence")
-
-        if keep_last < 0:
-            raise ValueError(f"``keep_last`` must be >= 0, got {keep_last}")
+        keep_last = self._resolve_prune_keep_last(thread_ids, strategy, keep_last)
 
         if keep_last >= 1:
             return

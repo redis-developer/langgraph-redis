@@ -49,7 +49,7 @@ TestContainers. The library handles container lifecycle automatically.
 ```python
 from testcontainers.redis import RedisContainer
 
-# Use redis:8 (has all required modules) or redis/redis-stack-server:latest
+# Use redis:8 (has all required modules)
 redis_container = RedisContainer("redis:8")
 redis_container.start()
 try:
@@ -64,8 +64,13 @@ finally:
 ### Setup and Dependencies
 
 ```bash
-poetry install --all-extras  # Install all dependencies with poetry (from README)
+make install  # uv sync --locked --all-groups: dev and docs groups, exactly as uv.lock pins them
 ```
+
+Make targets run with `uv run --no-sync`, so they never install anything: run `make install` first. `uv sync` is exact,
+so a narrower sync (for example `uv sync --group docs`) uninstalls the other groups; run `make install` again afterwards.
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`; `make lint` fails while the lockfile
+is out of date.
 
 ### Testing
 
@@ -75,27 +80,28 @@ make test                   # Run tests with verbose output
 make test-coverage          # Run tests with coverage
 make coverage-report        # Show coverage report in terminal
 make coverage-html          # Generate HTML coverage report
-pytest tests/test_specific.py  # Run specific test file
-pytest tests/test_specific.py::test_function  # Run specific test
-pytest --run-api-tests      # Include API integration tests
+uv run --no-sync pytest tests/test_specific.py  # Run specific test file
+uv run --no-sync pytest tests/test_specific.py::test_function  # Run specific test
+uv run --no-sync pytest --run-api-tests      # Include API integration tests
 ```
 
 **Important**: Always use `make test-all` when evaluating changes to ensure all tests pass, including API integration
 tests.
 
-Note: Tests automatically use TestContainers for Redis - do not manually start Redis containers.
+Note: Tests automatically use TestContainers for Redis - do not manually start Redis containers. Each run gets its own
+Compose project, so concurrent suites on one Docker host do not interfere. `REDIS_TEST_PROJECT_PREFIX` pins the project
+prefix instead; runs sharing a prefix tear down each other's Redis.
 
 ### Code Quality
 
 ```bash
 make format          # Format code with black and isort
-make lint            # Run formatting, type checking, and other linters
+make lint            # Run formatting, type checking, and the uv.lock check
 make check-types     # Run mypy type checking
 make check           # Run both linting and tests
 make find-dead-code  # Find unused code with vulture
-poetry run check-format      # Check formatting without modifying
-poetry run check-sort-imports # Check import sorting
-poetry run check-lint        # Run all linting checks
+uv run --no-sync black --check ./langgraph                       # Check formatting without modifying
+uv run --no-sync isort ./langgraph --check-only --profile black  # Check import sorting
 ```
 
 ### Development
@@ -106,7 +112,7 @@ make clean           # Remove cache and build artifacts
 
 ## Code Style Guidelines
 
-- Use Black for formatting with target versions py39-py313
+- Use Black for formatting with target versions py311-py315
 - Sort imports with isort (black profile)
 - Strict typing required (disallow_untyped_defs=True)
 - Follow PEP 8 naming conventions (snake_case for functions/variables)

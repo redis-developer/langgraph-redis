@@ -9,10 +9,7 @@ import pytest
 def test_version_matches_pyproject():
     """Test that the version in version.py matches pyproject.toml."""
     # Read version from pyproject.toml
-    try:
-        import tomllib
-    except ImportError:
-        import tomli as tomllib  # type: ignore
+    import tomllib
 
     # Find pyproject.toml
     current = Path(__file__).resolve()
@@ -28,7 +25,7 @@ def test_version_matches_pyproject():
 
     with open(pyproject_path, "rb") as f:
         data = tomllib.load(f)
-        expected_version = data["tool"]["poetry"]["version"]
+        expected_version = data["project"]["version"]
 
     # Import and check version
     from langgraph.checkpoint.redis.version import __version__
