@@ -30,8 +30,9 @@ def _content_to_str(content: Any) -> str:
 
     When using the OpenAI Responses API, AIMessage.content is a list of
     content blocks (dicts with 'type' and 'text' keys) rather than a plain
-    string. SemanticMessageHistory requires string content, so we extract
-    and join the text from all blocks.
+    string. A user message has the same form when it carries images or files.
+    SemanticMessageHistory requires string content, so we extract and join
+    the text from all blocks.
 
     Args:
         content: Message content — either a string or a list of content blocks.
@@ -144,13 +145,13 @@ class ConversationMemoryMiddleware(AsyncRedisMiddleware):
             if isinstance(message, dict):
                 role = message.get("role", "")
                 if role == "user":
-                    return message.get("content", "")
+                    return _content_to_str(message.get("content", ""))
             else:
                 msg_type = getattr(message, "type", None) or getattr(
                     message, "role", None
                 )
                 if msg_type in ("user", "human"):
-                    return getattr(message, "content", "")
+                    return _content_to_str(getattr(message, "content", ""))
 
         return ""
 
