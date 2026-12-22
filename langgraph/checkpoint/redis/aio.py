@@ -1626,6 +1626,7 @@ class AsyncRedisSaver(
                         idx = str(write_data.get("idx", 0))
                         writes_dict[(task_id, idx)] = {
                             "task_id": task_id,
+                            "task_path": write_data.get("task_path", ""),
                             "idx": idx,
                             "channel": write_data.get("channel", ""),
                             "type": write_data.get("type", ""),
@@ -1646,18 +1647,22 @@ class AsyncRedisSaver(
             filter_expression=(Tag("thread_id") == to_storage_safe_id(thread_id))
             & (Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns))
             & (Tag("checkpoint_id") == to_storage_safe_id(checkpoint_id)),
-            return_fields=["task_id", "idx", "channel", "type", "$.blob"],
+            return_fields=[
+                "task_id",
+                "$.task_path",
+                "idx",
+                "channel",
+                "type",
+                "$.blob",
+            ],
             num_results=1000,  # Adjust as needed
         )
 
         writes_results = await self.checkpoint_writes_index.search(writes_query)
 
-        # Sort results by idx to maintain order
-        sorted_writes = sorted(writes_results.docs, key=lambda x: getattr(x, "idx", 0))
-
         # Build the writes dictionary from search results
         search_writes_dict: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for doc in sorted_writes:
+        for doc in writes_results.docs:
             task_id = str(getattr(doc, "task_id", ""))
             idx = str(getattr(doc, "idx", 0))
             blob_data = getattr(doc, "$.blob", "")
@@ -1666,6 +1671,7 @@ class AsyncRedisSaver(
                 blob_data = blob_data.encode("utf-8")
             search_writes_dict[(task_id, idx)] = {
                 "task_id": task_id,
+                "task_path": getattr(doc, "$.task_path", ""),
                 "idx": idx,
                 "channel": str(getattr(doc, "channel", "")),
                 "type": str(getattr(doc, "type", "")),
@@ -1870,6 +1876,7 @@ class AsyncRedisSaver(
                             idx_val = str(write_data.get("idx", 0))
                             writes_by_checkpoint[batch_key][(task_id, idx_val)] = {
                                 "task_id": task_id,
+                                "task_path": write_data.get("task_path", ""),
                                 "idx": idx_val,
                                 "channel": write_data.get("channel", ""),
                                 "type": write_data.get("type", ""),
@@ -1909,6 +1916,7 @@ class AsyncRedisSaver(
                     return_fields=[
                         "checkpoint_id",
                         "task_id",
+                        "$.task_path",
                         "idx",
                         "channel",
                         "type",
@@ -1934,6 +1942,7 @@ class AsyncRedisSaver(
 
                     fallback_writes_by_checkpoint[checkpoint_id][(task_id, idx_str)] = {
                         "task_id": task_id,
+                        "task_path": getattr(doc, "$.task_path", ""),
                         "idx": idx_str,
                         "channel": getattr(doc, "channel", ""),
                         "type": getattr(doc, "type", ""),

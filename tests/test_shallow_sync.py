@@ -16,6 +16,7 @@ from langgraph.checkpoint.redis.base import (
     CHECKPOINT_WRITE_PREFIX,
 )
 from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
+from tests.pending_writes_utils import ORDERED, TASKS, written_values
 
 
 @pytest.fixture
@@ -642,3 +643,16 @@ def test_pr37_writes_persist_for_hitl_support(redis_url: str) -> None:
 
         finally:
             redis_client.close()
+
+
+def test_pending_writes_are_in_task_path_order(redis_url: str) -> None:
+    config: RunnableConfig = {"configurable": {"thread_id": "1", "checkpoint_ns": ""}}
+    with _saver(redis_url) as saver:
+        config = saver.put(
+            config, empty_checkpoint(), {"source": "loop", "step": 1}, {}
+        )
+        for task_id, path, values in TASKS:
+            saver.put_writes(config, [("log", v) for v in values], task_id, path)
+
+        assert written_values(saver.get_tuple(config)) == ORDERED
+        assert [written_values(item) for item in saver.list(config)] == [ORDERED]

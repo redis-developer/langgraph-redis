@@ -847,18 +847,22 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
             filter_expression=(Tag("thread_id") == to_storage_safe_id(thread_id))
             & (Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns))
             & (Tag("checkpoint_id") == to_storage_safe_id(checkpoint_id)),
-            return_fields=["task_id", "idx", "channel", "type", "$.blob"],
+            return_fields=[
+                "task_id",
+                "$.task_path",
+                "idx",
+                "channel",
+                "type",
+                "$.blob",
+            ],
             num_results=1000,  # Adjust as needed
         )
 
         writes_results = self.checkpoint_writes_index.search(writes_query)
 
-        # Sort results by idx to maintain order
-        sorted_writes = sorted(writes_results.docs, key=lambda x: getattr(x, "idx", 0))
-
         # Build the writes dictionary
         writes_dict: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for doc in sorted_writes:
+        for doc in writes_results.docs:
             task_id = str(getattr(doc, "task_id", ""))
             idx = str(getattr(doc, "idx", 0))
             blob_data = getattr(doc, "$.blob", "")
@@ -867,6 +871,7 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                 blob_data = blob_data.encode("utf-8")
             writes_dict[(task_id, idx)] = {
                 "task_id": task_id,
+                "task_path": getattr(doc, "$.task_path", ""),
                 "idx": idx,
                 "channel": str(getattr(doc, "channel", "")),
                 "type": str(getattr(doc, "type", "")),
@@ -904,18 +909,22 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
             filter_expression=(Tag("thread_id") == to_storage_safe_id(thread_id))
             & (Tag("checkpoint_ns") == to_storage_safe_str(checkpoint_ns))
             & (Tag("checkpoint_id") == to_storage_safe_id(checkpoint_id)),
-            return_fields=["task_id", "idx", "channel", "type", "$.blob"],
+            return_fields=[
+                "task_id",
+                "$.task_path",
+                "idx",
+                "channel",
+                "type",
+                "$.blob",
+            ],
             num_results=1000,  # Adjust as needed
         )
 
         writes_results = self.checkpoint_writes_index.search(writes_query)
 
-        # Sort results by idx to maintain order
-        sorted_writes = sorted(writes_results.docs, key=lambda x: getattr(x, "idx", 0))
-
         # Build the writes dictionary
         writes_dict: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for doc in sorted_writes:
+        for doc in writes_results.docs:
             task_id = str(getattr(doc, "task_id", ""))
             idx = str(getattr(doc, "idx", 0))
             blob_data = getattr(doc, "$.blob", "")
@@ -924,6 +933,7 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                 blob_data = blob_data.encode("utf-8")
             writes_dict[(task_id, idx)] = {
                 "task_id": task_id,
+                "task_path": getattr(doc, "$.task_path", ""),
                 "idx": idx,
                 "channel": str(getattr(doc, "channel", "")),
                 "type": str(getattr(doc, "type", "")),
@@ -937,7 +947,11 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
     def _load_writes(
         serde: SerializerProtocol, task_id_to_data: dict[tuple[str, str], dict]
     ) -> list[PendingWrite]:
-        """Deserialize pending writes."""
+        """Deserialize pending writes in LangGraph's `writes_sort_key` order.
+
+        LangGraph replays them in the order returned here. The key is spelled out
+        because langgraph-checkpoint 4.1.1 doesn't export it.
+        """
         writes = [
             (
                 task_id,
@@ -946,7 +960,14 @@ class BaseRedisSaver(BaseCheckpointSaver[str], Generic[RedisClientType, IndexTyp
                     (data["type"], BaseRedisSaver._decode_blob_static(data["blob"]))
                 ),
             )
-            for (task_id, _), data in task_id_to_data.items()
+            for (task_id, _), data in sorted(
+                task_id_to_data.items(),
+                key=lambda item: (
+                    item[1].get("task_path", ""),
+                    item[0][0],
+                    int(item[0][1]),
+                ),
+            )
         ]
         return writes
 

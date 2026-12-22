@@ -3,13 +3,14 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, List, Literal
+from typing import Annotated, Any, List, Literal, TypedDict
 from uuid import uuid4
 
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_core.tools.base import BaseTool
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
     Checkpoint,
@@ -17,10 +18,13 @@ from langgraph.checkpoint.base import (
     create_checkpoint,
     empty_checkpoint,
 )
+from langgraph.graph import START, StateGraph
+from langgraph.types import Send
 from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from langgraph.checkpoint.redis import BaseRedisSaver, RedisSaver
+from tests.pending_writes_utils import ORDERED, TASKS, written_values
 
 
 @pytest.fixture
@@ -741,3 +745,45 @@ def test_root_graph_checkpoint(
         checkpoints = list(checkpointer.list(config))
         assert len(checkpoints) > 0
         assert checkpoints[-1].checkpoint["id"] == latest["id"]
+
+
+def test_pending_writes_are_in_task_path_order(
+    resp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saver = RedisSaver(redis_client=resp3_client)
+    saver.setup()
+    config: RunnableConfig = {"configurable": {"thread_id": "1", "checkpoint_ns": ""}}
+    config = saver.put(config, empty_checkpoint(), {"source": "loop", "step": 1}, {})
+    for task_id, path, values in TASKS:
+        saver.put_writes(config, [("log", v) for v in values], task_id, path)
+
+    assert written_values(saver.get_tuple(config)) == ORDERED
+    assert [written_values(item) for item in saver.list(config)] == [ORDERED]
+
+    def fail(*args: Any) -> int:
+        raise RuntimeError("registry unavailable")
+
+    # get_tuple falls back to the search index when the registry read fails
+    monkeypatch.setattr(saver._key_registry, "get_write_count", fail)
+    assert written_values(saver.get_tuple(config)) == ORDERED
+
+
+def test_get_state_keeps_the_order_of_parallel_writes(redis_url: str) -> None:
+    """LangGraph rebuilds a DeltaChannel by replaying pending_writes in order."""
+
+    def append_writes(state: list[int], writes: list[list[int]]) -> list[int]:
+        return state + [value for write in writes for value in write]
+
+    class State(TypedDict):
+        log: Annotated[list[int], DeltaChannel(append_writes)]
+
+    builder = StateGraph(State)
+    builder.add_node("work", lambda task: {"log": [task["n"]]})
+    builder.add_conditional_edges(
+        START, lambda state: [Send("work", {"n": n}) for n in range(8)], ["work"]
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+    with _saver(redis_url) as saver:
+        graph = builder.compile(checkpointer=saver)
+        ran = graph.invoke({"log": []}, config)["log"]
+        assert graph.get_state(config).values["log"] == ran
