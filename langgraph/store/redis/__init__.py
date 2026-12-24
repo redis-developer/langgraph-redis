@@ -821,7 +821,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                             else getattr(doc, "id", None)
                         )
                         if doc_id:
-                            doc_uuid = doc_id.split(":")[1]
+                            doc_uuid = doc_id.rsplit(REDIS_KEY_SEPARATOR, 1)[-1]
                             store_key = (
                                 f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
                             )
@@ -840,7 +840,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                         )
                         if not doc_id:
                             continue
-                        doc_uuid = doc_id.split(":")[1]
+                        doc_uuid = doc_id.rsplit(REDIS_KEY_SEPARATOR, 1)[-1]
                         store_key = (
                             f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
                         )
