@@ -63,8 +63,9 @@ _tag_escaper = _TagValueEscaper()
 
 # TODO(https://github.com/redis/redis-vl-python/pull/836): once a redisvl
 # release ships it, SearchIndex.aggregate() and AsyncSearchIndex.aggregate()
-# return an AggregateResult on RESP3 too. Then call them directly and delete
-# _value() and _to_aggregate_result().
+# return an AggregateResult on RESP3 too. Then call them directly here and in
+# the checkpoint savers' list() helpers (langgraph/checkpoint/redis/base.py),
+# and delete _value() and _to_aggregate_result().
 def _value(mapping: dict[Any, Any], key: str, default: Any = None) -> Any:
     """A RESP3 map entry, whether the client decoded its keys or not."""
     return mapping.get(key, mapping.get(key.encode(), default))

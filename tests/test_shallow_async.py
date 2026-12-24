@@ -13,6 +13,13 @@ from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from langgraph.checkpoint.redis.ashallow import AsyncShallowRedisSaver
+from tests.list_history_utils import (
+    COUNT,
+    PROTOCOLS,
+    assert_threads,
+    shallow_put_args,
+    thread_ids,
+)
 
 
 @pytest.fixture
@@ -564,3 +571,41 @@ async def test_async_shallow_redis_saver_context_manager_after_sync_construction
         await saver.aput(config, chk, meta, {})
         result = await saver.aget_tuple(config)
         assert result is not None
+
+
+# alist() past the FT.SEARCH limit (#260); setup shared in list_history_utils
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_async_shallow_alist_returns_the_checkpoint_of_every_thread(
+    redis_url: str, protocol: int
+) -> None:
+    client = Redis.from_url(redis_url, protocol=protocol)
+    try:
+        saver = AsyncShallowRedisSaver(redis_client=client)
+        await saver.asetup()
+        expected = thread_ids(COUNT)
+        for step, thread_id in enumerate(expected):
+            await saver.aput(*shallow_put_args(thread_id, step))
+
+        assert_threads([t async for t in saver.alist(None)], expected)
+        # A limit above the server's FT.SEARCH maximum doesn't raise
+        assert len([t async for t in saver.alist(None, limit=COUNT - 20)]) == (
+            COUNT - 20
+        )
+        # A small limit stays on the single FT.SEARCH
+        assert len([t async for t in saver.alist(None, limit=5)]) == 5
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("count", [99, 101, 150])
+async def test_async_shallow_alist_without_limit_returns_more_than_100(
+    redis_url: str, count: int
+) -> None:
+    async with AsyncShallowRedisSaver.from_conn_string(redis_url) as saver:
+        expected = thread_ids(count)
+        for step, thread_id in enumerate(expected):
+            await saver.aput(*shallow_put_args(thread_id, step))
+
+        assert_threads([t async for t in saver.alist(None)], expected)
