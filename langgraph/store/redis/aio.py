@@ -700,32 +700,6 @@ class AsyncRedisStore(
             offset=offset,
         )
 
-    def batch(self: AsyncRedisStore, ops: Iterable[Op]) -> list[Result]:
-        """Execute batch of operations synchronously.
-
-        Args:
-            ops: Operations to execute in batch
-
-        Returns:
-            Results from batch execution
-
-        Raises:
-            asyncio.InvalidStateError: If called from the main event loop
-        """
-        try:
-            if asyncio.get_running_loop():
-                raise asyncio.InvalidStateError(
-                    "Synchronous calls to AsyncRedisStore are only allowed from a "
-                    "different thread. From the main thread, use the async interface."
-                    "For example, use `await store.abatch(...)` or `await "
-                    "store.aget(...)`"
-                )
-        except RuntimeError:
-            pass
-        return asyncio.run_coroutine_threadsafe(
-            self.abatch(ops), asyncio.get_event_loop()
-        ).result()
-
     async def _execute_namespace_cursor(
         self, request: AggregateRequest | Cursor, node: Any, *, delete: bool = False
     ) -> Any:
