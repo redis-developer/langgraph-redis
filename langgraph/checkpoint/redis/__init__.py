@@ -1375,6 +1375,7 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
                 return_fields=[
                     "checkpoint_id",
                     "task_id",
+                    "$.task_path",
                     "idx",
                     "channel",
                     "type",
@@ -1396,6 +1397,7 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
                 idx = str(doc.idx)
                 writes_by_checkpoint[checkpoint_id][(task_id, idx)] = {
                     "task_id": task_id,
+                    "task_path": getattr(doc, "$.task_path", ""),
                     "idx": idx,
                     "channel": getattr(doc, "channel", ""),
                     "type": getattr(doc, "type", ""),

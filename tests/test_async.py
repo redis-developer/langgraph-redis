@@ -26,6 +26,7 @@ from redisvl.exceptions import RedisVLError
 
 from langgraph.checkpoint.redis import BaseRedisSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+from tests.pending_writes_utils import ORDERED, TASKS, written_values
 
 
 @pytest.fixture
@@ -1017,3 +1018,25 @@ async def test_async_redis_saver_context_manager_after_sync_construction(
         await saver.aput(config, chk, meta, {})
         result = await saver.aget_tuple(config)
         assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_pending_writes_are_in_task_path_order(
+    aresp3_client: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saver = AsyncRedisSaver(redis_client=aresp3_client)
+    await saver.asetup()
+    config: RunnableConfig = {"configurable": {"thread_id": "1", "checkpoint_ns": ""}}
+    config = await saver.aput(
+        config, empty_checkpoint(), {"source": "loop", "step": 1}, {}
+    )
+    for task_id, path, values in TASKS:
+        await saver.aput_writes(config, [("log", v) for v in values], task_id, path)
+
+    assert written_values(await saver.aget_tuple(config)) == ORDERED
+    assert [written_values(item) async for item in saver.alist(config)] == [ORDERED]
+
+    # Without the registry, both read the writes from the search index
+    monkeypatch.setattr(saver, "_key_registry", None)
+    assert written_values(await saver.aget_tuple(config)) == ORDERED
+    assert [written_values(item) async for item in saver.alist(config)] == [ORDERED]
