@@ -239,6 +239,7 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
         limit: Optional[int] = None,
     ) -> Iterator[CheckpointTuple]:
         """List checkpoints from Redis."""
+        self._validate_list_limit(limit)
         # Construct the filter expression
         filter_expression = []
         if config:
@@ -261,18 +262,8 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
                     Tag("checkpoint_id") == to_storage_safe_id(checkpoint_id)
                 )
 
-        if filter:
-            for k, v in filter.items():
-                if k == "source":
-                    filter_expression.append(Tag("source") == v)
-                elif k == "step":
-                    filter_expression.append(Num("step") == v)
-                elif k == "thread_id":
-                    filter_expression.append(Tag("thread_id") == to_storage_safe_id(v))
-                elif k == "run_id":
-                    filter_expression.append(Tag("run_id") == to_storage_safe_id(v))
-                else:
-                    raise ValueError(f"Unsupported filter key: {k}")
+        indexed_filters, metadata_filter = self._split_metadata_filters(filter)
+        filter_expression.extend(indexed_filters)
 
         if before:
             before_checkpoint_id = get_checkpoint_id(before)
@@ -290,30 +281,36 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
 
         # Construct the Redis query
         # Sort by checkpoint_id in descending order to get most recent checkpoints first
+        return_fields = [
+            "thread_id",
+            "checkpoint_ns",
+            "checkpoint_id",
+            "parent_checkpoint_id",
+            "$.checkpoint",
+            "$.metadata",
+            "has_writes",  # Include has_writes to optimize pending_writes loading
+        ]
         query = FilterQuery(
             filter_expression=combined_filter,
-            return_fields=[
-                "thread_id",
-                "checkpoint_ns",
-                "checkpoint_id",
-                "parent_checkpoint_id",
-                "$.checkpoint",
-                "$.metadata",
-                "has_writes",  # Include has_writes to optimize pending_writes loading
-            ],
+            return_fields=return_fields,
             num_results=limit or 10000,
             sort_by=("checkpoint_id", "DESC"),
         )
 
         # Execute the query
-        results = self.checkpoints_index.search(query)
+        if metadata_filter:
+            docs = self._search_metadata_matches(
+                combined_filter, return_fields, metadata_filter, limit
+            )
+        else:
+            docs = self.checkpoints_index.search(query).docs
 
         # Pre-process all docs to collect batch query requirements
-        all_docs_data = []
+        all_docs_data: list[dict[str, Any]] = []
         pending_sends_batch_keys = []
         pending_writes_batch_keys = []
 
-        for doc in results.docs:
+        for doc in docs:
             # Extract all attributes once
             doc_dict = doc.__dict__ if hasattr(doc, "__dict__") else {}
 
