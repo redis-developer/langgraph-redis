@@ -589,6 +589,16 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         """Execute PUT operations in batch."""
         operations, embedding_request = self._prepare_batch_PUT_queries(put_ops)
 
+        # Embed before writing anything: if the embedding call fails, the items
+        # being replaced must stay as they were.
+        text_params: list[tuple[str, str, str, str]] = []
+        vectors: list[list[float]] = []
+        if embedding_request and self.embeddings:
+            _, text_params = embedding_request
+            vectors = self.embeddings.embed_documents(
+                [text for _, _, _, text in text_params]
+            )
+
         # First delete any existing documents that are being updated/deleted
         for _, op in put_ops:
             namespace = _namespace_to_text(op.namespace)
@@ -668,12 +678,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 self.store_index.load(store_docs, keys=store_keys)
 
         # Handle vector embeddings with same IDs
-        if embedding_request and self.embeddings:
-            _, text_params = embedding_request
-            vectors = self.embeddings.embed_documents(
-                [text for _, _, _, text in text_params]
-            )
-
+        if text_params:
             vector_docs: list[dict[str, Any]] = []
             vector_keys: list[str] = []
 
