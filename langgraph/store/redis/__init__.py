@@ -29,7 +29,7 @@ from redis.commands.search.query import Query
 from redis.exceptions import RedisClusterException, RedisError, ResponseError
 from redisvl.exceptions import RedisSearchError
 from redisvl.index import SearchIndex
-from redisvl.query import FilterQuery, VectorQuery
+from redisvl.query import FilterQuery
 from redisvl.redis.connection import RedisConnectionFactory
 from redisvl.schema import StorageType
 from ulid import ULID
@@ -551,10 +551,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
                             # Also add vector keys for the same document
                             doc_uuid = doc_id.split(":")[-1]
-                            vector_key = (
-                                f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
+                            refresh_keys_by_idx[idx].extend(
+                                self._vector_keys(doc_uuid, data.get("vector_count", 1))
                             )
-                            refresh_keys_by_idx[idx].append(vector_key)
 
         # Now refresh TTLs for any keys that need it
         if refresh_keys_by_idx and self.ttl_config:
@@ -676,6 +675,13 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
 
             vector_docs: list[dict[str, Any]] = []
             vector_keys: list[str] = []
+            # The keys each item has left for its vectors
+            item_vector_keys = {
+                (doc["prefix"], doc["key"]): iter(
+                    self._vector_keys(doc["doc_id"], doc.get("vector_count", 1))
+                )
+                for doc in store_docs
+            }
 
             # Check if we're using hash storage for vectors
             vector_storage_type = "json"  # default
@@ -713,7 +719,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                         "updated_at": datetime.now(timezone.utc).timestamp(),
                     }
                 )
-                redis_vector_key = f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+                redis_vector_key = next(item_vector_keys[vector_key])
                 vector_keys.append(redis_vector_key)
 
                 # Add this vector key to the related keys list for TTL
@@ -774,6 +780,23 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
             res = _to_aggregate_result(self.store_index.aggregate(cursor), cursor)
         return matched[offset : offset + limit]
 
+    def _search_vectors(
+        self, vector: Any, query_str: str, offset: int, limit: int
+    ) -> dict[str, Any]:
+        """Map the store keys of the closest items to their closest vector.
+
+        An item has a vector for each text embedded for it, so the closest
+        vectors can belong to fewer items. Then this reads more of them.
+        """
+        num_vectors = offset + limit
+        while True:
+            query = self._vector_query(vector, query_str, num_vectors)
+            hits = self.vector_index.query(query)
+            closest = self._closest_vectors(hits)
+            if len(closest) >= offset + limit or len(hits) < num_vectors:
+                return dict(list(closest.items())[offset : offset + limit])
+            num_vectors *= 2
+
     def _batch_search_ops(
         self,
         search_ops: list[tuple[int, SearchOp]],
@@ -796,55 +819,20 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                 results[idx] = []
                 continue
             if op.query and idx in query_vectors:
-                # Vector similarity search
-                vector = query_vectors[idx]
-                vector_query = VectorQuery(
-                    vector=vector.tolist() if hasattr(vector, "tolist") else vector,
-                    vector_field_name="embedding",
-                    filter_expression=query_str,
-                    return_fields=["prefix", "key", "vector_distance"],
-                    num_results=offset + limit,
+                # Vector similarity search: map store key to vector result with distances
+                result_map = self._search_vectors(
+                    query_vectors[idx], query_str, offset, limit
                 )
-                vector_query.paging(offset, limit)
-                vector_results = self.vector_index.query(vector_query)
 
                 # Get matching store docs
-                result_map = {}  # Map store key to vector result with distances
-
                 if self.cluster_mode:
-                    store_docs = []
                     # Direct JSON GET for cluster mode
-                    for doc in vector_results:
-                        doc_id = (
-                            doc.get("id")
-                            if isinstance(doc, dict)
-                            else getattr(doc, "id", None)
-                        )
-                        if doc_id:
-                            doc_uuid = doc_id.split(":")[1]
-                            store_key = (
-                                f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
-                            )
-                            result_map[store_key] = doc
-                            # Fetch individually in cluster mode
-                            store_doc_item = self._redis.json().get(store_key)
-                            store_docs.append(store_doc_item)
-                    store_docs_raw = store_docs
+                    store_docs_raw = [
+                        self._redis.json().get(store_key) for store_key in result_map
+                    ]
                 else:
                     pipe = self._redis.pipeline(transaction=True)
-                    for doc in vector_results:
-                        doc_id = (
-                            doc.get("id")
-                            if isinstance(doc, dict)
-                            else getattr(doc, "id", None)
-                        )
-                        if not doc_id:
-                            continue
-                        doc_uuid = doc_id.split(":")[1]
-                        store_key = (
-                            f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
-                        )
-                        result_map[store_key] = doc
+                    for store_key in result_map:
                         pipe.json().get(store_key)
                     # Execute all lookups in one batch
                     store_docs_raw = pipe.execute()
@@ -905,10 +893,11 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                             refresh_keys.append(store_key)
                             # Also find associated vector keys with same ID
                             doc_id = store_key.split(":")[-1]
-                            vector_key = (
-                                f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+                            refresh_keys.extend(
+                                self._vector_keys(
+                                    doc_id, store_doc.get("vector_count", 1)
+                                )
                             )
-                            refresh_keys.append(vector_key)
 
                         items.append(item)
 
@@ -962,10 +951,9 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
                         refresh_keys.append(store_key)
                         # Also find associated vector keys with same ID
                         doc_id = store_key.split(":")[-1]
-                        vector_key = (
-                            f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+                        refresh_keys.extend(
+                            self._vector_keys(doc_id, data.get("vector_count", 1))
                         )
-                        refresh_keys.append(vector_key)
 
                     items.append(item)
 

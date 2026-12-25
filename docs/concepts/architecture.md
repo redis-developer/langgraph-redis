@@ -90,7 +90,7 @@ Every Redis key follows a deterministic pattern built from the data it represent
 | Checkpoint blob | `checkpoint_blob:{thread_id}:{namespace}:{channel}:{version}` |
 | Checkpoint write | `checkpoint_write:{thread_id}:{namespace}:{checkpoint_id}:{task_id}` |
 | Store item | `store:{uuid}` |
-| Store vector | `store_vectors:{uuid}` |
+| Store vector | `store_vectors:{uuid}`, with `:{n}` added for an item's further vectors |
 
 Key prefixes are configurable via constructor parameters (`checkpoint_prefix`, `checkpoint_write_prefix`, `store_prefix`, `vector_prefix`), which allows multiple independent saver or store instances to coexist on the same Redis deployment.
 
