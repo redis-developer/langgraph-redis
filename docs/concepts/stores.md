@@ -92,7 +92,7 @@ store.put(("notes",), "idea-1", {"text": "Redis is great for caching"})
 results = store.search(("notes",), query="database performance")
 ```
 
-Vector embeddings are stored in a separate Redis document (`store_vectors:{uuid}`) with their own RediSearch index. This separation keeps the primary store index lightweight while enabling vector similarity queries via RediSearch's vector search capabilities.
+Vector embeddings are stored in separate Redis documents (`store_vectors:{uuid}`, then `store_vectors:{uuid}:1` and so on when an item has several embedded texts) with their own RediSearch index. A search scores an item by its closest vector. This separation keeps the primary store index lightweight while enabling vector similarity queries via RediSearch's vector search capabilities.
 
 ### Vector Configuration
 

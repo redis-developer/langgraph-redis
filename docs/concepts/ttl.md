@@ -99,7 +99,7 @@ store = RedisStore(
 )
 ```
 
-When a store item has an associated vector document (`store_vectors:{uuid}`), the TTL is applied to both the item document and the vector document to keep them synchronized.
+When a store item has associated vector documents (`store_vectors:{uuid}`), the TTL is applied to the item document and its vector documents to keep them synchronized.
 
 ## Default Behavior
 

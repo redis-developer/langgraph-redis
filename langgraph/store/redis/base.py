@@ -46,6 +46,7 @@ from redis.commands.search.query import Query
 from redis.exceptions import ResponseError
 from redisvl.exceptions import RedisSearchError
 from redisvl.index import SearchIndex
+from redisvl.query import VectorQuery
 from redisvl.query.filter import FilterExpression, Tag
 from redisvl.redis.connection import (
     convert_index_info_to_schema,
@@ -474,6 +475,8 @@ class RedisDocument(TypedDict, total=False):
     ttl_minutes: Optional[float]
     expires_at: Optional[int]
     doc_id: str
+    # How many vectors the item has, if more than one
+    vector_count: int
 
 
 # Cleanup still queries the TEXT field "prefix" and TAG field "key", so keys and namespace labels
@@ -1165,17 +1168,53 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
                         else [(ix, tokenize_path(ix)) for ix in op.index]
                     )
 
+                    before = len(to_embed)
                     for path, tokenized_path in paths:
                         texts = get_text_at_path(op.value, tokenized_path)
                         for text in texts:
                             to_embed.append(
                                 (_namespace_to_text(op.namespace), op.key, path, text)
                             )
+                    if len(to_embed) - before > 1:
+                        doc["vector_count"] = len(to_embed) - before
 
             if to_embed:
                 embedding_request = ("", to_embed)
 
         return operations, embedding_request
+
+    def _vector_keys(self, doc_id: str, count: int) -> list[str]:
+        """The keys of an item's vectors, one for each text embedded for it.
+
+        The first is the item's id alone, as for an item with a single vector.
+        """
+        key = f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+        return [key, *(f"{key}{REDIS_KEY_SEPARATOR}{n}" for n in range(1, count))]
+
+    def _closest_vectors(self, hits: Iterable[Any]) -> dict[str, Any]:
+        """Map the store key of each item to its closest vector, closest item first.
+
+        ``hits`` are vector search results, ordered by distance.
+        """
+        closest: dict[str, Any] = {}
+        for hit in hits:
+            vector_key = hit.get("id") if isinstance(hit, dict) else hit.id
+            doc_id = vector_key.removeprefix(
+                f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}"
+            ).split(REDIS_KEY_SEPARATOR)[0]
+            closest.setdefault(f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_id}", hit)
+        return closest
+
+    @staticmethod
+    def _vector_query(vector: Any, query_str: str, num_vectors: int) -> VectorQuery:
+        """The query for the ``num_vectors`` vectors closest to ``vector``."""
+        return VectorQuery(
+            vector=vector.tolist() if hasattr(vector, "tolist") else vector,
+            vector_field_name="embedding",
+            filter_expression=query_str,
+            return_fields=["prefix", "key", "vector_distance"],
+            num_results=num_vectors,
+        )
 
     def _get_batch_search_queries(
         self,
