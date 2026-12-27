@@ -615,6 +615,12 @@ class BaseRedisStore(Generic[RedisClientType, IndexType]):
     # Serializer for handling complex objects like LangChain messages
     _serde: JsonPlusRedisSerializer
 
+    @staticmethod
+    def _key_with_prefix(key: str, target_prefix: str) -> str:
+        """Keep the document ID when switching between store and vector keys."""
+        doc_id = key.rsplit(REDIS_KEY_SEPARATOR, 1)[-1]
+        return f"{target_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+
     def _apply_ttl_to_keys(
         self,
         main_key: str,

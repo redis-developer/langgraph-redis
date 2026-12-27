@@ -1,14 +1,15 @@
-"""Tests for issue #99: Support customization of store prefixes.
-
-Issue: https://github.com/redis-developer/langgraph-redis/issues/99
-
-Feature request to allow customization of DEFAULT_STORE_PREFIX and
-DEFAULT_STORE_VECTOR_PREFIX to enable multiple isolated stores in the same Redis instance.
-"""
+"""Custom Redis store and vector prefixes, including isolation (issue #99)."""
 
 import pytest
+from langgraph.store.base import IndexConfig
 
 from langgraph.store.redis import AsyncRedisStore, RedisStore
+from tests.embed_test_utils import CharacterEmbeddings
+
+
+@pytest.fixture
+def vector_index_config() -> IndexConfig:
+    return {"dims": 16, "embed": CharacterEmbeddings(dims=16), "fields": ["text"]}
 
 
 def test_default_store_prefix_is_store(redis_url: str) -> None:
@@ -234,3 +235,48 @@ def test_backward_compatibility_no_prefix_specified(redis_url: str) -> None:
         item = store.get(namespace, "key1")
         assert item is not None
         assert item.value["data"] == "value1"
+
+
+@pytest.mark.parametrize("prefix", ["vectors", "app:tenant:vectors", "vecs:"])
+@pytest.mark.parametrize("cluster_mode", [False, True])
+def test_vector_search_with_custom_prefix(
+    redis_url: str, vector_index_config: IndexConfig, prefix: str, cluster_mode: bool
+) -> None:
+    with RedisStore.from_conn_string(
+        redis_url,
+        index=vector_index_config,
+        store_prefix="app:records",
+        vector_prefix=prefix,
+    ) as store:
+        store.setup()
+        store.put(("memories",), "preference", {"text": "tea"})
+        assert store.get(("memories",), "preference") is not None
+
+        # Exercise both the direct and the pipelined document lookup.
+        store.cluster_mode = cluster_mode
+        hits = store.search(("memories",), query="tea")
+        assert [(hit.key, hit.value) for hit in hits] == [
+            ("preference", {"text": "tea"})
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["vectors", "app:tenant:vectors", "vecs:"])
+@pytest.mark.parametrize("cluster_mode", [False, True])
+async def test_async_vector_search_with_custom_prefix(
+    redis_url: str, vector_index_config: IndexConfig, prefix: str, cluster_mode: bool
+) -> None:
+    async with AsyncRedisStore.from_conn_string(
+        redis_url,
+        index=vector_index_config,
+        store_prefix="app:records",
+        vector_prefix=prefix,
+    ) as store:
+        await store.aput(("memories",), "preference", {"text": "tea"})
+        assert await store.aget(("memories",), "preference") is not None
+
+        store.cluster_mode = cluster_mode
+        hits = await store.asearch(("memories",), query="tea")
+        assert [(hit.key, hit.value) for hit in hits] == [
+            ("preference", {"text": "tea"})
+        ]

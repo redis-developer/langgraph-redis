@@ -808,9 +808,8 @@ class AsyncRedisStore(
                             refresh_keys_by_idx[idx].append(doc_id)
 
                             # Also add vector keys for the same document
-                            doc_uuid = doc_id.split(":")[-1]
-                            vector_key = (
-                                f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
+                            vector_key = self._key_with_prefix(
+                                doc_id, self.vector_prefix
                             )
                             refresh_keys_by_idx[idx].append(vector_key)
 
@@ -1066,10 +1065,7 @@ class AsyncRedisStore(
                             else getattr(doc, "id", None)
                         )
                         if doc_id:
-                            doc_uuid = doc_id.split(":")[1]
-                            store_key = (
-                                f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
-                            )
+                            store_key = self._key_with_prefix(doc_id, self.store_prefix)
                             result_map[store_key] = doc
                             # Fetch individually in cluster mode
                             store_doc_item = await self._redis.json().get(store_key)  # type: ignore[misc]
@@ -1088,10 +1084,7 @@ class AsyncRedisStore(
                             else getattr(doc, "id", None)
                         )
                         if doc_id:
-                            doc_uuid = doc_id.split(":")[1]
-                            store_key = (
-                                f"{self.store_prefix}{REDIS_KEY_SEPARATOR}{doc_uuid}"
-                            )
+                            store_key = self._key_with_prefix(doc_id, self.store_prefix)
                             result_map[store_key] = doc
                             pipeline.json().get(store_key)
                     store_docs_raw = await pipeline.execute()
@@ -1151,9 +1144,8 @@ class AsyncRedisStore(
                         if op.refresh_ttl:
                             refresh_keys.append(store_key)
                             # Also find associated vector keys with same ID
-                            doc_id = store_key.split(":")[-1]
-                            vector_key = (
-                                f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+                            vector_key = self._key_with_prefix(
+                                store_key, self.vector_prefix
                             )
                             refresh_keys.append(vector_key)
 
@@ -1211,9 +1203,8 @@ class AsyncRedisStore(
                     if op.refresh_ttl:
                         refresh_keys.append(store_key)
                         # Also find associated vector keys with same ID
-                        doc_id = store_key.split(":")[-1]
-                        vector_key = (
-                            f"{self.vector_prefix}{REDIS_KEY_SEPARATOR}{doc_id}"
+                        vector_key = self._key_with_prefix(
+                            store_key, self.vector_prefix
                         )
                         refresh_keys.append(vector_key)
 
