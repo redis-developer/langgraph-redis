@@ -13,6 +13,7 @@ from typing import (
     Iterable,
     Literal,
     Optional,
+    Self,
     Sequence,
     cast,
 )
@@ -510,7 +511,7 @@ class AsyncRedisStore(
         ttl: Optional[TTLConfig] = None,
         store_prefix: str = STORE_PREFIX,
         vector_prefix: str = STORE_VECTOR_PREFIX,
-    ) -> AsyncIterator[AsyncRedisStore]:
+    ) -> AsyncIterator[Self]:
         """Create store from Redis connection string."""
         async with cls(
             redis_url=conn_string,
@@ -541,7 +542,7 @@ class AsyncRedisStore(
                     f"Failed to create vector index with schema: {self.vector_schema}. Error: {str(e)}"
                 ) from e
 
-    async def __aenter__(self) -> AsyncRedisStore:
+    async def __aenter__(self) -> Self:
         """Async context manager enter."""
         # Client info was already set in __init__,
         # but we'll set it again here to be consistent with checkpoint code

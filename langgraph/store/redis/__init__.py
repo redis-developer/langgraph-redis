@@ -9,7 +9,7 @@ import math
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterable, Iterator, Optional, Sequence, cast
+from typing import Any, Iterable, Iterator, Optional, Self, Sequence, cast
 
 from langgraph.store.base import (
     BaseStore,
@@ -143,7 +143,7 @@ class RedisStore(BaseStore, BaseRedisStore[Redis, SearchIndex]):
         ttl: Optional[TTLConfig] = None,
         store_prefix: str = STORE_PREFIX,
         vector_prefix: str = STORE_VECTOR_PREFIX,
-    ) -> Iterator[RedisStore]:
+    ) -> Iterator[Self]:
         """Create store from Redis connection string."""
         client = None
         try:

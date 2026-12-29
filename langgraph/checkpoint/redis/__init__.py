@@ -3,7 +3,18 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union, cast
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Self,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import orjson
 from langchain_core.runnables import RunnableConfig
@@ -1125,7 +1136,7 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
         ttl: Optional[Dict[str, Any]] = None,
         checkpoint_prefix: str = CHECKPOINT_PREFIX,
         checkpoint_write_prefix: str = CHECKPOINT_WRITE_PREFIX,
-    ) -> Iterator[RedisSaver]:
+    ) -> Iterator[Self]:
         """Create a new RedisSaver instance."""
         saver: Optional[RedisSaver] = None
         try:

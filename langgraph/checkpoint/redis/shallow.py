@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterator, List, Optional, Self, Sequence, Tuple, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -100,7 +100,7 @@ class ShallowRedisSaver(BaseRedisSaver[Redis, SearchIndex]):
         channel_cache_max_size: Optional[int] = None,
         checkpoint_prefix: str = CHECKPOINT_PREFIX,
         checkpoint_write_prefix: str = CHECKPOINT_WRITE_PREFIX,
-    ) -> Iterator[ShallowRedisSaver]:
+    ) -> Iterator[Self]:
         """Create a new ShallowRedisSaver instance."""
         saver: Optional[ShallowRedisSaver] = None
         try:

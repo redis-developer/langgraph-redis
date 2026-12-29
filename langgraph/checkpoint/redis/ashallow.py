@@ -8,7 +8,18 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import TracebackType
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple, Type, cast
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    List,
+    Optional,
+    Self,
+    Sequence,
+    Tuple,
+    Type,
+    cast,
+)
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -88,7 +99,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
 
         self._separator = REDIS_KEY_SEPARATOR
 
-    async def __aenter__(self) -> AsyncShallowRedisSaver:
+    async def __aenter__(self) -> Self:
         """Async context manager enter."""
         await self.asetup()
 
@@ -127,7 +138,7 @@ class AsyncShallowRedisSaver(BaseRedisSaver[AsyncRedis, AsyncSearchIndex]):
         ttl: Optional[dict[str, Any]] = None,
         checkpoint_prefix: str = CHECKPOINT_PREFIX,
         checkpoint_write_prefix: str = CHECKPOINT_WRITE_PREFIX,
-    ) -> AsyncIterator[AsyncShallowRedisSaver]:
+    ) -> AsyncIterator[Self]:
         """Create a new AsyncShallowRedisSaver instance."""
         async with cls(
             redis_url=redis_url,

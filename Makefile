@@ -17,7 +17,7 @@ format:
 	uv run --no-sync black ./langgraph ./tests/
 
 check-types:
-	uv run --no-sync mypy ./langgraph
+	uv run --no-sync mypy ./langgraph tests/test_subclass_types.py
 
 check-lock:
 	uv lock --check

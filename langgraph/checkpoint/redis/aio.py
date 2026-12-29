@@ -13,6 +13,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Type,
@@ -217,7 +218,7 @@ class AsyncRedisSaver(
 
         return key
 
-    async def __aenter__(self) -> AsyncRedisSaver:
+    async def __aenter__(self) -> Self:
         """Async context manager enter."""
         await self.asetup()
 
@@ -1435,7 +1436,7 @@ class AsyncRedisSaver(
         ttl: Optional[Dict[str, Any]] = None,
         checkpoint_prefix: str = CHECKPOINT_PREFIX,
         checkpoint_write_prefix: str = CHECKPOINT_WRITE_PREFIX,
-    ) -> AsyncIterator[AsyncRedisSaver]:
+    ) -> AsyncIterator[Self]:
         async with cls(
             redis_url=redis_url,
             redis_client=redis_client,

@@ -3,7 +3,7 @@
 import logging
 import threading
 from abc import ABC, abstractmethod
-from typing import Any, Generic, Optional, TypeVar
+from typing import Any, Generic, Optional, Self, TypeVar
 
 from redis import Redis
 
@@ -102,7 +102,7 @@ class BaseRedisMiddleware(ABC, Generic[RedisClientType]):
             except Exception as e:
                 logger.warning(f"Error closing Redis client: {e}")
 
-    def __enter__(self) -> "BaseRedisMiddleware[RedisClientType]":
+    def __enter__(self) -> Self:
         """Enter context manager."""
         return self
 

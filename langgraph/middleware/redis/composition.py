@@ -7,7 +7,7 @@ for use with create_agent.
 """
 
 import logging
-from typing import Any, Awaitable, Callable, List, Optional, Sequence, Union
+from typing import Any, Awaitable, Callable, List, Optional, Self, Sequence, Union
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import (
@@ -234,7 +234,7 @@ class MiddlewareStack(AgentMiddleware):
             except Exception as e:
                 logger.warning(f"Error closing middleware: {e}")
 
-    async def __aenter__(self) -> "MiddlewareStack":
+    async def __aenter__(self) -> Self:
         """Enter async context manager."""
         return self
 

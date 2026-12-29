@@ -7,7 +7,7 @@ compatible with LangChain's AgentMiddleware protocol.
 import asyncio
 import logging
 from abc import abstractmethod
-from typing import Any, Awaitable, Callable, Generic, Optional, TypeVar, Union
+from typing import Any, Awaitable, Callable, Generic, Optional, Self, TypeVar, Union
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import (
@@ -115,7 +115,7 @@ class AsyncRedisMiddleware(AgentMiddleware, Generic[AsyncRedisClientType]):
             except Exception as e:
                 logger.warning(f"Error closing async Redis client: {e}")
 
-    async def __aenter__(self) -> "AsyncRedisMiddleware[AsyncRedisClientType]":
+    async def __aenter__(self) -> Self:
         """Enter async context manager."""
         return self
 
