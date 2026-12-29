@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain.agents.middleware.types import ModelResponse
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from langgraph.middleware.redis.types import ConversationMemoryConfig
 
@@ -405,3 +405,47 @@ class TestConversationMemoryMiddleware:
         ]
         query = middleware._extract_query(messages)
         assert query == "What is AI?"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_dict", [True, False])
+    async def test_user_message_with_content_blocks(self, as_dict: bool) -> None:
+        """A user message made of content blocks is searched and stored by its text."""
+        from langgraph.middleware.redis.conversation_memory import (
+            ConversationMemoryMiddleware,
+        )
+
+        content = [
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+        message = (
+            {"role": "user", "content": content} if as_dict else HumanMessage(content)
+        )
+
+        with patch(
+            "langgraph.middleware.redis.conversation_memory.SemanticMessageHistory"
+        ) as mock_history_class:
+            mock_history = MagicMock()
+            mock_history.get_relevant = MagicMock(return_value=[])
+            mock_history_class.return_value = mock_history
+
+            middleware = ConversationMemoryMiddleware(
+                ConversationMemoryConfig(redis_client=AsyncMock())
+            )
+            seen_messages = []
+
+            async def mock_handler(request: dict) -> ModelResponse:
+                seen_messages.extend(request["messages"])
+                return ModelResponse(result=[AIMessage(content="A red bicycle.")])
+
+            await middleware.awrap_model_call({"messages": [message]}, mock_handler)
+
+        # The model still gets the original message, image included.
+        assert seen_messages == [message]
+        assert mock_history.get_relevant.call_args.kwargs["prompt"] == (
+            "What is in this picture?"
+        )
+        assert [call.args[0] for call in mock_history.add_messages.call_args_list] == [
+            [{"role": "user", "content": "What is in this picture?"}],
+            [{"role": "llm", "content": "A red bicycle."}],
+        ]
