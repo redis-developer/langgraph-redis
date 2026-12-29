@@ -1,10 +1,23 @@
 """Unit tests for SemanticCacheMiddleware."""
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain.agents import create_agent
+from langchain.agents.structured_output import ProviderStrategy
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from pydantic import BaseModel
 
 from langgraph.middleware.redis.types import SemanticCacheConfig
+
+
+class Weather(BaseModel):
+    """Structured output schema used by the response_format tests."""
+
+    city: str
+    temp: int
 
 
 class TestSemanticCacheMiddleware:
@@ -449,3 +462,54 @@ class TestSemanticCacheMiddleware:
                 "Handler should NOT be called — semantic similarity "
                 "within threshold should return cached response"
             )
+
+    @pytest.mark.asyncio
+    async def test_agent_keeps_structured_response_on_repeated_prompt(self) -> None:
+        """An agent with response_format gets structured_response on every run.
+
+        A cache entry holds only the message, so answering the second run from
+        the cache would leave structured_response unset.
+        """
+        from langgraph.middleware.redis.semantic_cache import SemanticCacheMiddleware
+
+        entries: dict[str, str] = {}
+
+        async def acheck(prompt: str) -> list[dict[str, str]]:
+            return [{"response": entries[prompt]}] if prompt in entries else []
+
+        async def astore(prompt: str, response: str) -> None:
+            entries[prompt] = response
+
+        class FakeModel(GenericFakeChatModel):
+            def bind_tools(self, tools: Any, **kwargs: Any) -> "FakeModel":
+                return self
+
+        with patch(
+            "langgraph.middleware.redis.semantic_cache.SemanticCache"
+        ) as mock_cache_class:
+            mock_cache_class.return_value = MagicMock(acheck=acheck, astore=astore)
+
+            agent = create_agent(
+                FakeModel(
+                    messages=iter(
+                        [
+                            AIMessage(content='{"city": "Paris", "temp": 21}'),
+                            AIMessage(content='{"city": "Paris", "temp": 22}'),
+                        ]
+                    )
+                ),
+                tools=[],
+                middleware=[
+                    SemanticCacheMiddleware(
+                        SemanticCacheConfig(redis_client=AsyncMock())
+                    )
+                ],
+                response_format=ProviderStrategy(Weather),
+            )
+            state = {"messages": [{"role": "user", "content": "Weather in Paris?"}]}
+            first = await agent.ainvoke(state)
+            second = await agent.ainvoke(state)
+
+        assert first["structured_response"] == Weather(city="Paris", temp=21)
+        assert second["structured_response"] == Weather(city="Paris", temp=22)
+        assert entries == {}

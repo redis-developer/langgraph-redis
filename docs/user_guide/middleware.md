@@ -17,7 +17,8 @@ Middleware implements LangChain's `AgentMiddleware` protocol and works with
 
 Caches LLM responses by semantic similarity. When a new request is
 semantically close to a previously cached one, the cached response is
-returned without calling the LLM.
+returned without calling the LLM. Requests with a `response_format`
+(structured output) always go to the LLM.
 
 ```python
 from langgraph.middleware.redis import SemanticCacheMiddleware, SemanticCacheConfig

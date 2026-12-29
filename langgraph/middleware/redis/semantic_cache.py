@@ -186,6 +186,7 @@ class SemanticCacheMiddleware(AsyncRedisMiddleware):
 
     By default, only "final" responses (those without tool_calls) are cached.
     This prevents caching intermediate responses that require tool execution.
+    Requests with a ``response_format`` (structured output) bypass the cache.
 
     Example:
         ```python
@@ -391,8 +392,16 @@ class SemanticCacheMiddleware(AsyncRedisMiddleware):
         # Support both dict-style and LangChain ModelRequest types
         if isinstance(request, dict):
             messages = request.get("messages", [])
+            response_format = request.get("response_format")
         else:
             messages = getattr(request, "messages", [])
+            response_format = getattr(request, "response_format", None)
+
+        # A cache entry holds only the message, not the parsed
+        # structured_response, so a hit would lose the structured output.
+        if response_format is not None:
+            return await handler(request)
+
         prompt = self._extract_prompt(messages)
 
         if not prompt:
