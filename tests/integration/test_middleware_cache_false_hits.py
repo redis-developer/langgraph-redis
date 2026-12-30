@@ -1047,8 +1047,19 @@ class TestVolatileArgDetection:
 
             assert call_count[0] == 2, "Volatile arg 'timestamp' should prevent caching"
 
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            {"date": "2024-01-01"},
+            [[{"date": "today"}]],
+            ([{"region": "east"}, {"date": "today"}],),
+        ],
+        ids=["dict", "nested-lists", "tuple-of-lists"],
+    )
     @pytest.mark.asyncio
-    async def test_nested_date_arg_skips_cache(self, redis_url: str) -> None:
+    async def test_nested_date_arg_skips_cache(
+        self, redis_url: str, filters: object
+    ) -> None:
         """Nested volatile arg name should also prevent caching."""
         from langgraph.middleware.redis.tool_cache import DEFAULT_VOLATILE_ARG_NAMES
 
@@ -1073,7 +1084,7 @@ class TestVolatileArgDetection:
 
             req = {
                 "tool_name": "query",
-                "args": {"filter": {"date": "2024-01-01"}},
+                "args": {"filter": filters},
                 "id": "c1",
             }
             await middleware.awrap_tool_call(req, handler)
