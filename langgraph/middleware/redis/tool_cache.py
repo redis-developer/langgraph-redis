@@ -127,7 +127,7 @@ class ToolResultCacheMiddleware(AsyncRedisMiddleware):
     def _has_volatile_args(self, args: Dict[str, Any]) -> bool:
         """Check if args contain volatile argument names at any nesting depth.
 
-        Recurses into nested dicts and into dicts inside lists/tuples.
+        Checks dictionaries even when separated by multiple lists or tuples.
 
         Args:
             args: The tool arguments dict.
@@ -139,17 +139,18 @@ class ToolResultCacheMiddleware(AsyncRedisMiddleware):
         volatile_names = self._config.volatile_arg_names
         if not volatile_names:
             return False
-        for key, value in args.items():
-            if key in volatile_names:
-                return True
+
+        def contains_volatile(value: Any) -> bool:
             if isinstance(value, dict):
-                if self._has_volatile_args(value):
-                    return True
-            elif isinstance(value, (list, tuple)):
-                for item in value:
-                    if isinstance(item, dict) and self._has_volatile_args(item):
-                        return True
-        return False
+                return any(
+                    key in volatile_names or contains_volatile(item)
+                    for key, item in value.items()
+                )
+            if isinstance(value, (list, tuple)):
+                return any(contains_volatile(item) for item in value)
+            return False
+
+        return contains_volatile(args)
 
     def _has_side_effect_prefix(self, tool_name: str) -> bool:
         """Check if tool name starts with a configured side-effect prefix.
