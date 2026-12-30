@@ -1586,90 +1586,122 @@ class RedisSaver(BaseRedisSaver[Union[Redis, RedisCluster], SearchIndex]):
         """
         storage_safe_thread_id = to_storage_safe_id(thread_id)
 
-        # Delete all checkpoints for this thread
-        checkpoint_query = FilterQuery(
-            filter_expression=Tag("thread_id") == storage_safe_thread_id,
-            return_fields=["checkpoint_ns", "checkpoint_id"],
-            num_results=10000,  # Get all checkpoints for this thread
-        )
+        def delete_keys(keys_to_delete: List[str]) -> None:
+            # Execute deletions based on cluster mode
+            if self.cluster_mode:
+                # For cluster mode, delete keys individually
+                for key in keys_to_delete:
+                    self._redis.delete(key)
+            elif keys_to_delete:
+                # For non-cluster mode, use pipeline for efficiency
+                pipeline = self._redis.pipeline()
+                for key in keys_to_delete:
+                    pipeline.delete(key)
+                pipeline.execute()
 
-        checkpoint_results = self.checkpoints_index.search(checkpoint_query)
-
-        # Collect all keys to delete
-        keys_to_delete = []
+        # A single search returns at most num_results documents, so search
+        # and delete in batches until no more of this thread's documents are
+        # found. The search timeout is disabled for the same reason as in
+        # prune(): under the default ON_TIMEOUT=RETURN policy, a timed-out
+        # search returns a partial set that looks complete.
+        #
+        # TAG matching is case-insensitive, so a search can also return
+        # documents whose stored thread_id differs from this thread's only in
+        # case. Those belong to a different thread: skip them, and stop when
+        # a batch holds none of this thread's documents, since the skipped
+        # documents are never deleted here.
         checkpoint_namespaces = set()
-
-        for doc in checkpoint_results.docs:
-            checkpoint_ns = getattr(doc, "checkpoint_ns", "")
-            checkpoint_id = getattr(doc, "checkpoint_id", "")
-
-            # Track unique namespaces for latest pointer cleanup
-            checkpoint_namespaces.add(checkpoint_ns)
-
-            # Delete checkpoint key
-            checkpoint_key = self._make_redis_checkpoint_key_cached(
-                thread_id, checkpoint_ns, checkpoint_id
+        while True:
+            checkpoint_query = FilterQuery(
+                filter_expression=Tag("thread_id") == storage_safe_thread_id,
+                return_fields=["thread_id", "checkpoint_ns", "checkpoint_id"],
+                num_results=10000,
             )
-            keys_to_delete.append(checkpoint_key)
+            checkpoint_query.timeout(0)
+            checkpoint_results = self.checkpoints_index.search(checkpoint_query)
+            docs = [
+                doc
+                for doc in checkpoint_results.docs
+                if getattr(doc, "thread_id", None) == storage_safe_thread_id
+            ]
+            if not docs:
+                break
 
-        # Add latest checkpoint pointers to deletion list
-        for checkpoint_ns in checkpoint_namespaces:
-            latest_pointer_key = self._make_redis_checkpoint_latest_key(
-                thread_id,
-                from_storage_safe_str(checkpoint_ns),
-            )
-            keys_to_delete.append(latest_pointer_key)
-
-        # Channel values are stored inline — no separate blob keys to clean up.
-
-        # Delete all writes for this thread
-        writes_query = FilterQuery(
-            filter_expression=Tag("thread_id") == storage_safe_thread_id,
-            return_fields=["checkpoint_ns", "checkpoint_id", "task_id", "idx"],
-            num_results=10000,
-        )
-
-        writes_results = self.checkpoint_writes_index.search(writes_query)
-
-        for doc in writes_results.docs:
-            checkpoint_ns = getattr(doc, "checkpoint_ns", "")
-            checkpoint_id = getattr(doc, "checkpoint_id", "")
-            task_id = getattr(doc, "task_id", "")
-            idx = getattr(doc, "idx", 0)
-
-            write_key = self._make_redis_checkpoint_writes_key(
-                storage_safe_thread_id, checkpoint_ns, checkpoint_id, task_id, idx
-            )
-            keys_to_delete.append(write_key)
-
-        # Delete the registry sorted sets for each checkpoint
-        if self._key_registry:
-            # Get unique checkpoints from the results we already have
+            keys_to_delete = []
             processed_checkpoints = set()
-            for doc in checkpoint_results.docs:
+            for doc in docs:
                 checkpoint_ns = getattr(doc, "checkpoint_ns", "")
                 checkpoint_id = getattr(doc, "checkpoint_id", "")
-                checkpoint_key = (thread_id, checkpoint_ns, checkpoint_id)
 
-                if checkpoint_key not in processed_checkpoints:
-                    processed_checkpoints.add(checkpoint_key)
-                    # Add the write registry key for this checkpoint
-                    zset_key = self._key_registry.make_write_keys_zset_key(
-                        thread_id, checkpoint_ns, checkpoint_id
-                    )
-                    keys_to_delete.append(zset_key)
+                # Track unique namespaces for latest pointer cleanup
+                checkpoint_namespaces.add(checkpoint_ns)
 
-        # Execute all deletions based on cluster mode
-        if self.cluster_mode:
-            # For cluster mode, delete keys individually
-            for key in keys_to_delete:
-                self._redis.delete(key)
-        else:
-            # For non-cluster mode, use pipeline for efficiency
-            pipeline = self._redis.pipeline()
-            for key in keys_to_delete:
-                pipeline.delete(key)
-            pipeline.execute()
+                # Delete checkpoint key
+                checkpoint_key = self._make_redis_checkpoint_key_cached(
+                    thread_id, checkpoint_ns, checkpoint_id
+                )
+                keys_to_delete.append(checkpoint_key)
+
+                # Delete the registry sorted set for this checkpoint
+                if self._key_registry:
+                    checkpoint_identity = (checkpoint_ns, checkpoint_id)
+                    if checkpoint_identity not in processed_checkpoints:
+                        processed_checkpoints.add(checkpoint_identity)
+                        zset_key = self._key_registry.make_write_keys_zset_key(
+                            thread_id, checkpoint_ns, checkpoint_id
+                        )
+                        keys_to_delete.append(zset_key)
+
+            delete_keys(keys_to_delete)
+
+        # Delete the latest checkpoint pointers.
+        # Channel values are stored inline — no separate blob keys to clean up.
+        delete_keys(
+            [
+                self._make_redis_checkpoint_latest_key(
+                    thread_id,
+                    from_storage_safe_str(checkpoint_ns),
+                )
+                for checkpoint_ns in checkpoint_namespaces
+            ]
+        )
+
+        # Delete all writes for this thread, in batches as above
+        while True:
+            writes_query = FilterQuery(
+                filter_expression=Tag("thread_id") == storage_safe_thread_id,
+                return_fields=[
+                    "thread_id",
+                    "checkpoint_ns",
+                    "checkpoint_id",
+                    "task_id",
+                    "idx",
+                ],
+                num_results=10000,
+            )
+            writes_query.timeout(0)
+            writes_results = self.checkpoint_writes_index.search(writes_query)
+            docs = [
+                doc
+                for doc in writes_results.docs
+                if getattr(doc, "thread_id", None) == storage_safe_thread_id
+            ]
+            if not docs:
+                break
+
+            keys_to_delete = []
+            for doc in docs:
+                checkpoint_ns = getattr(doc, "checkpoint_ns", "")
+                checkpoint_id = getattr(doc, "checkpoint_id", "")
+                task_id = getattr(doc, "task_id", "")
+                idx = getattr(doc, "idx", 0)
+
+                write_key = self._make_redis_checkpoint_writes_key(
+                    storage_safe_thread_id, checkpoint_ns, checkpoint_id, task_id, idx
+                )
+                keys_to_delete.append(write_key)
+
+            delete_keys(keys_to_delete)
 
     def _read_prune_checkpoints(
         self, configs: Sequence[RunnableConfig]
